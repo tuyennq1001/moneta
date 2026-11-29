@@ -32,6 +32,7 @@ esac
 CONTENTS="$APP_BUNDLE/Contents"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
+"$ROOT_DIR/scripts/build_app_icon.sh"
 swiftc "${SWIFT_FLAGS[@]}" -framework Cocoa -framework WebKit \
   "$ROOT_DIR/macos_app/main.swift" -o "$CONTENTS/MacOS/Moneta"
 cp "$ROOT_DIR/macos_app/Info.plist" "$CONTENTS/Info.plist"
