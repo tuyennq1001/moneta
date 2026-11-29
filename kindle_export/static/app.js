@@ -249,15 +249,65 @@ async function loadAmazonStatus() {
     const libBooks = amazonStatus.library?.books || [];
     renderLibraryDropdown(libBooks);
 
-    if (amazonStatus.auth_job?.status === "running") {
+    const latestAmazonJob = [amazonStatus.auth_job, amazonStatus.library_job]
+      .filter(Boolean)
+      .sort((a, b) => Date.parse(b.updated_at || b.created_at) - Date.parse(a.updated_at || a.created_at))[0];
+    if (latestAmazonJob) {
       $("autoLoginHint").textContent =
-        amazonStatus.auth_job.message || "Đang chờ đăng nhập Amazon...";
-    } else if (amazonStatus.auth_job?.status === "completed") {
-      $("autoLoginHint").textContent = "";
+        latestAmazonJob.error || latestAmazonJob.message || "";
     }
+    renderBrowserSessionBanner();
     syncSpeedProfileUI();
     updateMissingAiBanner();
   } catch (_) {}
+}
+
+function renderBrowserSessionBanner() {
+  const banner = $("browserSessionBanner");
+  if (!banner) return;
+  const session = amazonStatus?.browser_session;
+  const active = Boolean(session?.active);
+  banner.style.display = active ? "flex" : "none";
+  if (!active) return;
+
+  const owner = session.owner || {};
+  const label = owner.label || "Một tác vụ Kindle";
+  const reference = owner.asin
+    ? `ASIN ${owner.asin}`
+    : owner.book_id && !owner.book_id.startsWith("__")
+    ? owner.book_id
+    : "";
+  const started = session.started_at
+    ? new Date(session.started_at).toLocaleTimeString()
+    : "";
+  const details = [reference, started ? `bắt đầu lúc ${started}` : ""]
+    .filter(Boolean)
+    .join(" · ");
+  const isStopping = Boolean(session.stop_requested);
+  $("browserSessionTitle").textContent = isStopping
+    ? `Đang dừng: ${label}`
+    : `${label} đang dùng trình duyệt Kindle`;
+  $("browserSessionDetails").textContent = isStopping
+    ? `${details ? `${details}. ` : ""}Đang chờ đóng phiên trình duyệt an toàn.`
+    : `${details ? `${details}. ` : ""}Các tác vụ Kindle khác đang chờ phiên này hoàn tất.`;
+  const stopBtn = $("stopBrowserSessionBtn");
+  stopBtn.disabled = isStopping;
+  stopBtn.textContent = isStopping ? "⏳ Đang dừng…" : "⏹ Dừng phiên Kindle";
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForJob(job, onUpdate = () => {}) {
+  let current = job;
+  while (current?.status === "running") {
+    onUpdate(current);
+    await sleepMs(800);
+    current = await api(`/api/jobs/${encodeURIComponent(current.job_id)}`);
+  }
+  onUpdate(current);
+  return current;
 }
 
 function renderLibraryDropdown(libBooks) {
@@ -384,12 +434,40 @@ function renderDetailView() {
   const isRunning = job?.status === "running";
   renderJobBanner(job);
 
-  // Partial Banner
+  // Capture recovery banner: show the next action when an Autopilot book is empty.
+  const isAutopilot = b.source_type === "autopilot";
   const showPartial = b.capture_state === "partial" && !isRunning;
-  $("partialBanner").style.display = showPartial ? "flex" : "none";
-  if (showPartial) {
-    $("partialTitle").textContent = `⏸ Sách chưa lấy đủ trang (hiện có ${b.page_count} trang)`;
-    $("resumeCaptureBtn").textContent = "▶ Lấy nốt các trang còn lại";
+  const showEmptyCapture = isAutopilot && b.capture_state === "empty" && !isRunning;
+  const showCaptureHelp = showPartial || showEmptyCapture;
+  $("partialBanner").style.display = showCaptureHelp ? "flex" : "none";
+  if (showCaptureHelp) {
+    const session = amazonStatus?.browser_session;
+    const sessionOwner = session?.active ? session.owner?.label : "";
+    if (showEmptyCapture) {
+      const previousFailed = ["failed", "stopped"].includes(b.latest_job?.status);
+      $("partialTitle").textContent = previousFailed
+        ? "⚠️ Chưa lấy được trang Kindle"
+        : "📥 Sách chưa có trang Kindle";
+      $("partialDesc").textContent = sessionOwner
+        ? `${sessionOwner} đang giữ trình duyệt Kindle. Hãy đợi xong hoặc dừng phiên đó rồi thử lại.`
+        : previousFailed
+        ? "Lần lấy trước chưa thành công. Xem nhật ký phía trên, rồi thử lấy trang lại để tạo EPUB."
+        : "Chưa có trang nguồn nên chưa thể tạo EPUB. Hãy lấy trang Kindle trước.";
+      $("resumeCaptureBtn").textContent = previousFailed
+        ? "↻ Thử lại lấy trang Kindle"
+        : "📥 Lấy trang Kindle";
+    } else {
+      $("partialTitle").textContent = `⏸ Sách chưa lấy đủ trang (hiện có ${b.page_count} trang)`;
+      $("partialDesc").textContent = sessionOwner
+        ? `${sessionOwner} đang giữ trình duyệt Kindle. Hãy đợi xong hoặc dừng phiên đó rồi lấy nốt.`
+        : "Hãy lấy nốt các trang còn lại để hoàn tất Bản gốc trước khi dịch sang ngôn ngữ khác.";
+      $("resumeCaptureBtn").textContent = "▶ Lấy nốt các trang còn lại";
+    }
+    $("resumeCaptureBtn").disabled = isRunning || Boolean(session?.active);
+    $("resumeCaptureBtn").title = sessionOwner
+      ? `Trình duyệt Kindle đang được dùng bởi ${sessionOwner}.`
+      : "Tiếp tục lấy trang Kindle cho sách này.";
+    $("partialViewImagesBtn").style.display = b.page_count > 0 ? "inline-flex" : "none";
   }
 
   // Editions Matrix
@@ -473,14 +551,24 @@ function renderEditionsMatrix(b, isRunning) {
       <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="original" data-lang="vi" data-force="1" title="Đóng gói lại file EPUB Bản gốc từ dữ liệu OCR đã có. File EPUB cũ sẽ bị ghi đè." ${isRunning || !aiReady ? "disabled" : ""}>↻ Tạo lại</button>
     `;
   } else {
-    origStateHtml = isPartialCapture
+    origStateHtml = !hasPages
+      ? `<span class="edition-state">Chưa có trang Kindle — hãy lấy trang trước để tạo EPUB</span>`
+      : isPartialCapture
       ? `<span class="edition-state">Mới có ${b.page_count} trang (chưa đủ sách)</span>`
       : `<span class="edition-state">Chưa tạo</span>`;
     const createOrigLabel = isPartialCapture
       ? `Tạo bản tạm (${b.page_count} trang)`
       : "✨ Tạo Bản gốc";
+    const createOrigDisabled = !hasPages || isRunning || !aiReady;
+    const createOrigReason = !hasPages
+      ? "Chưa có trang Kindle. Hãy bấm ‘Lấy trang Kindle’ phía trên trước."
+      : isRunning
+      ? "Đang có tiến trình xử lý sách."
+      : !aiReady
+      ? "Hãy kết nối công cụ AI để OCR và tạo EPUB."
+      : "";
     origActionsHtml = `
-      <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="original" data-lang="vi" data-force="0" ${!hasPages || isRunning || !aiReady ? "disabled" : ""}>${createOrigLabel}</button>
+      <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="original" data-lang="vi" data-force="0" title="${createOrigReason}" ${createOrigDisabled ? "disabled" : ""}>${createOrigLabel}</button>
     `;
   }
 
@@ -614,6 +702,7 @@ async function loadPreviewData() {
 function renderReader() {
   if (!previewData) return;
   $("readerBookTitle").textContent = previewData.title || previewData.book_id;
+  $("readerCoverBtn").setAttribute("aria-label", `Xem bìa EPUB của ${previewData.title || previewData.book_id}`);
 
   const isRunning = currentBookDetail?.latest_job?.status === "running";
   $("readerPartialPill").style.display = isRunning ? "inline-block" : "none";
@@ -662,6 +751,64 @@ function renderReader() {
     $("readerTextShell").style.display = "grid";
     if ($("readerLayoutBtn")) $("readerLayoutBtn").style.display = "inline-flex";
     renderReaderChapters(false);
+  }
+}
+
+function renderReaderCoverDialog() {
+  if (!previewData) return;
+  const image = $("readerCoverImage");
+  const url = previewData.cover_url || "";
+  $("readerCoverMetadata").textContent = `${previewData.title || previewData.book_id} · ${previewData.author || "Chưa rõ tác giả"} · Dùng chung cho các phiên bản`;
+  $("readerCoverError").style.display = "none";
+  $("readerCoverRetryBtn").style.display = "none";
+  $("readerCoverEmpty").style.display = url ? "none" : "grid";
+  $("readerCoverLoading").style.display = url ? "grid" : "none";
+  image.style.display = "none";
+  image.onload = () => {
+    $("readerCoverLoading").style.display = "none";
+    $("readerCoverEmpty").style.display = "none";
+    image.style.display = "block";
+  };
+  image.onerror = () => {
+    $("readerCoverLoading").style.display = "none";
+    image.style.display = "none";
+    $("readerCoverEmpty").style.display = "grid";
+    $("readerCoverError").textContent = "Không tải được ảnh bìa. Hãy chọn ảnh khác hoặc thử tải lại.";
+    $("readerCoverError").style.display = "block";
+    $("readerCoverRetryBtn").style.display = "inline-flex";
+  };
+  if (url) {
+    image.src = url + (url.includes("?") ? "&" : "?") + "v=" + Date.now();
+  } else {
+    image.removeAttribute("src");
+  }
+}
+
+function openReaderCoverDialog() {
+  $("readerCoverDialog").style.display = "grid";
+  renderReaderCoverDialog();
+}
+
+function closeReaderCoverDialog() {
+  $("readerCoverDialog").style.display = "none";
+}
+
+async function uploadReaderCover(file) {
+  if (!file || !currentBookId) return;
+  const form = new FormData();
+  form.append("file", file);
+  try {
+    const result = await api(`/api/books/${encodeURIComponent(currentBookId)}/cover`, {
+      method: "POST",
+      body: form
+    });
+    previewData.cover_url = result.cover_url;
+    renderReaderCoverDialog();
+  } catch (err) {
+    $("readerCoverError").textContent = err.message;
+    $("readerCoverError").style.display = "block";
+  } finally {
+    $("readerCoverFile").value = "";
   }
 }
 
@@ -968,22 +1115,50 @@ $("setLoginAmazonComBtn").addEventListener("click", () =>
   triggerAmazonLogin("read.amazon.com")
 );
 
+$("stopBrowserSessionBtn").addEventListener("click", async () => {
+  const btn = $("stopBrowserSessionBtn");
+  btn.disabled = true;
+  btn.textContent = "⏳ Đang gửi yêu cầu dừng…";
+  try {
+    await api("/api/kindle-browser/stop", { method: "POST" });
+    await loadAmazonStatus();
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = "⏹ Dừng phiên Kindle";
+    alert(err.message);
+  }
+});
+
 $("amazonLibraryBtn").addEventListener("click", async () => {
   const domain = $("autoDomainSelect").value;
   const btn = $("amazonLibraryBtn");
   btn.disabled = true;
   btn.textContent = "⏳ Đang quét...";
   try {
-    const res = await api("/api/amazon/library", {
+    const job = await api("/api/amazon/library", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ domain })
     });
-    renderLibraryDropdown(res.books || []);
-    $("autoLoginHint").textContent = `Đã tìm thấy ${(res.books || []).length} sách trên ${domain}.`;
+    const finalJob = await waitForJob(job, (current) => {
+      if (current?.status === "running") {
+        btn.textContent = "⏳ Đang quét...";
+        $("autoLoginHint").textContent = current.message || "Đang quét thư viện Kindle…";
+      }
+    });
+    if (finalJob?.status === "failed") {
+      throw new Error(finalJob.error || finalJob.message || "Không quét được thư viện Kindle.");
+    }
     await loadAmazonStatus();
+    if (finalJob?.status === "stopped") {
+      $("autoLoginHint").textContent = finalJob.message || "Đã dừng quét thư viện Kindle.";
+      return;
+    }
+    const foundBooks = amazonStatus?.library?.books || [];
+    renderLibraryDropdown(foundBooks);
+    $("autoLoginHint").textContent = `Đã tìm thấy ${foundBooks.length} sách trên ${domain}.`;
   } catch (err) {
-    alert(err.message);
+    $("autoLoginHint").textContent = err.message;
   } finally {
     btn.disabled = false;
     btn.textContent = "🔄 Quét kệ sách";
@@ -1075,26 +1250,34 @@ $("openReaderBtn").addEventListener("click", () => openReader("auto"));
 $("livePreviewWhileRunningBtn").addEventListener("click", () => openReader("auto"));
 $("partialViewImagesBtn").addEventListener("click", () => openReader("images"));
 
+function buildCaptureRetryRequest(book) {
+  const saved = book.last_autopilot_request || {};
+  const provider = saved.provider || $("detailProviderSelect").value;
+  return {
+    kindle_input: saved.kindle_input || book.asin,
+    domain: saved.domain || book.domain || "read.amazon.co.jp",
+    direction: saved.direction || "auto",
+    mode: saved.mode || "original",
+    target_lang: saved.target_lang || "vi",
+    provider,
+    max_pages: Number(saved.max_pages) || 1000,
+    delay: Number(saved.delay) || 0.8,
+    speed_profile: saved.speed_profile || selectedSpeedProfile,
+    headless: saved.headless ?? false,
+    resume: book.page_count > 0,
+    capture_only: Boolean(saved.capture_only) || !isProviderReady(provider)
+  };
+}
+
 $("resumeCaptureBtn").addEventListener("click", async () => {
   const b = currentBookDetail;
   if (!b) return;
-  const prov = $("detailProviderSelect").value;
-  const captureOnly = !isProviderReady(prov);
   try {
     if (b.asin) {
       await api("/api/autopilot/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          kindle_input: b.asin,
-          domain: b.domain || "read.amazon.co.jp",
-          direction: "auto",
-          mode: "original",
-          provider: prov,
-          speed_profile: selectedSpeedProfile,
-          resume: true,
-          capture_only: captureOnly
-        })
+        body: JSON.stringify(buildCaptureRetryRequest(b))
       });
     } else {
       await api(`/api/books/${encodeURIComponent(b.book_id)}/mac-capture`, {
@@ -1107,6 +1290,9 @@ $("resumeCaptureBtn").addEventListener("click", async () => {
       });
     }
     await refreshCurrentBook();
+    const res = await api("/api/books");
+    books = res.books || [];
+    renderSidebar();
   } catch (err) {
     alert(err.message);
   }
@@ -1209,6 +1395,15 @@ $("readerBackBtn").addEventListener("click", () => {
   switchView("detail");
   refreshCurrentBook();
 });
+$("readerCoverBtn").addEventListener("click", openReaderCoverDialog);
+$("readerCoverCloseBtn").addEventListener("click", closeReaderCoverDialog);
+$("readerCoverRetryBtn").addEventListener("click", renderReaderCoverDialog);
+$("readerCoverDialog").addEventListener("click", (event) => {
+  if (event.target === $("readerCoverDialog")) closeReaderCoverDialog();
+});
+$("readerCoverFile").addEventListener("change", (event) => {
+  uploadReaderCover(event.target.files?.[0]);
+});
 document.querySelectorAll(".rmode-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     if (btn.disabled) return;
@@ -1268,6 +1463,10 @@ window.addEventListener("resize", () => {
 });
 
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("readerCoverDialog").style.display !== "none") {
+    closeReaderCoverDialog();
+    return;
+  }
   if (currentView !== "reader") return;
   const tag = (document.activeElement?.tagName || "").toLowerCase();
   if (tag === "input" || tag === "textarea" || tag === "select") return;

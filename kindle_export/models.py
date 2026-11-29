@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -62,6 +62,7 @@ class MergedDocument(BaseModel):
     book_id: str
     detected_language: str = "ja"
     cover_rel_path: str = ""
+    content_fingerprint: str = ""
     total_pages: int = 0
     merged_sentence_count: int = 0
     blocks: list[DocumentBlock] = Field(default_factory=list)
@@ -74,6 +75,7 @@ class TranslatedDocument(BaseModel):
     provider: str = ""
     model: str = ""
     cover_rel_path: str = ""
+    source_fingerprint: str = ""
     glossary: list[dict[str, str]] = Field(default_factory=list)
     blocks: list[DocumentBlock] = Field(default_factory=list)
 
@@ -88,5 +90,6 @@ class BookMetadata(BaseModel):
     domain: str = "read.amazon.co.jp"
     capture_complete: bool = False
     started_from_beginning: bool = False
+    last_autopilot_request: dict[str, Any] = Field(default_factory=dict)
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)

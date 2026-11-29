@@ -13,7 +13,7 @@ from typing import Any, Callable
 from .ai_providers import AIError, build_ai_adapter
 from .config import AppSettings
 from .models import DocumentBlock, MergedDocument, TranslatedDocument
-from .storage import BookWorkspace, atomic_write_json
+from .storage import BookWorkspace, atomic_write_json, document_fingerprint
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -299,6 +299,7 @@ def run_translation_pipeline(
             provider=provider_name,
             model=model_name,
             cover_rel_path=merged.cover_rel_path,
+            source_fingerprint=merged.content_fingerprint or document_fingerprint(merged.blocks),
             blocks=merged.blocks,
         )
         atomic_write_json(workspace.translated_doc_path(target_code), out_doc.model_dump())
@@ -424,6 +425,7 @@ def run_translation_pipeline(
         provider=provider_name,
         model=model_name,
         cover_rel_path=merged.cover_rel_path,
+        source_fingerprint=merged.content_fingerprint or document_fingerprint(merged.blocks),
         glossary=glossary,
         blocks=final_blocks,
     )

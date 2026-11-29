@@ -158,9 +158,17 @@ def _match_pub_toc_entry(
     target_no_num = _compact_norm(_strip_chapter_num_prefix(label))
     if not target_norm:
         return None
+    chapter_marker = bool(
+        re.fullmatch(
+            r"第\s*[\d一二三四五六七八九十百〇零]+\s*[章節回部]"
+            r"|(?:chapter|part)\s+\d+",
+            unicodedata.normalize("NFKC", label).strip(),
+            flags=re.IGNORECASE,
+        )
+    )
 
-    # Pass 1: prefer heading blocks (outside printed TOC pages) with strong match
-    best_body_match: int | None = None
+    # Match publisher labels exactly after normalization. Loose substring matches
+    # can bind a chapter to a repeated book-title heading or the wrong chapter.
     for idx in range(search_start, len(blocks)):
         blk = blocks[idx]
         if blk.type != "heading":
@@ -175,15 +183,16 @@ def _match_pub_toc_entry(
                 continue
             if c_norm == target_norm or (target_no_num and c_no_num == target_no_num):
                 return idx
-            if (
-                len(target_norm) >= 6
-                and len(c_norm) >= 6
-                and (target_norm in c_norm or c_norm in target_norm)
-            ):
-                if best_body_match is None:
-                    best_body_match = idx
-
-    return best_body_match
+            if chapter_marker:
+                candidate = unicodedata.normalize("NFKC", cand_txt).strip()
+                marker = unicodedata.normalize("NFKC", label).strip()
+                if re.match(
+                    rf"^{re.escape(marker)}(?=$|[\s:：.、,，;；\-–—])",
+                    candidate,
+                    flags=re.IGNORECASE,
+                ):
+                    return idx
+    return None
 
 
 def _find_printed_toc_pages(
@@ -249,13 +258,22 @@ def _build_chapters_from_publisher_toc(
 
     search_start = 0
     split_points: list[tuple[int, str]] = []  # (start_block_idx, chapter_title)
+    seen_labels: set[str] = set()
+    title_norms = {_compact_norm(title) for title in title_candidates if _compact_norm(title)}
 
     for entry in publisher_toc:
         if not isinstance(entry, dict):
             continue
         label = str(entry.get("label") or "").strip()
-        if not label or _compact_norm(label) in _SKIP_PUB_TOC_LABELS:
+        label_norm = _compact_norm(label)
+        if (
+            not label_norm
+            or label_norm in _SKIP_PUB_TOC_LABELS
+            or label_norm in title_norms
+            or label_norm in seen_labels
+        ):
             continue
+        seen_labels.add(label_norm)
         matched_idx = _match_pub_toc_entry(
             label=label,
             blocks=blocks,

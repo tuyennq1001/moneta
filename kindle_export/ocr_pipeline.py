@@ -20,7 +20,13 @@ from .models import (
     MergedDocument,
     OCRBlock,
 )
-from .storage import BookWorkspace, analyze_page_image, atomic_write_bytes, atomic_write_json
+from .storage import (
+    BookWorkspace,
+    analyze_page_image,
+    atomic_write_bytes,
+    atomic_write_json,
+    document_fingerprint,
+)
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -545,13 +551,13 @@ def merge_pages_into_document(
     merged_sentence_count = 0
     block_seq = 1
 
-    for page_idx, (page_path, page_ocr) in enumerate(cached_pages):
-        if page_idx == 0 and page_ocr.is_cover:
+    for page_path, page_ocr in cached_pages:
+        if page_ocr.is_cover:
             cover_file = workspace.assets_dir / "cover.jpg"
-            if _crop_and_save_cover(page_path, cover_file):
+            has_custom_cover = (workspace.assets_dir / "custom_cover.jpg").is_file()
+            if not cover_rel and not has_custom_cover and _crop_and_save_cover(page_path, cover_file):
                 cover_rel = "assets/cover.jpg"
-            if not page_ocr.blocks:
-                continue
+            continue
 
         checked_first_textual_on_page = False
         ill_idx = 1
@@ -642,10 +648,14 @@ def merge_pages_into_document(
             last_prose_idx = len(merged_blocks) - 1
             block_seq += 1
 
+    if not cover_rel and (workspace.assets_dir / "cover.jpg").is_file():
+        cover_rel = "assets/cover.jpg"
+
     doc = MergedDocument(
         book_id=workspace.book_id,
         detected_language=primary_lang,
         cover_rel_path=cover_rel,
+        content_fingerprint=document_fingerprint(merged_blocks),
         total_pages=len(cached_pages),
         merged_sentence_count=merged_sentence_count,
         blocks=merged_blocks,
