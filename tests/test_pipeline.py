@@ -12,10 +12,16 @@ from PIL import Image, ImageDraw
 from kindle_export.capture_mac import PageIngestTracker
 from kindle_export.config import AppSettings
 from kindle_export.epub_builder import build_epub_file
-from kindle_export.models import CachedPageOCR, OCRBlock
+from kindle_export.models import CachedPageOCR, OCRBlock, TranslatedDocument
 from kindle_export.ocr_pipeline import merge_pages_into_document, should_merge_paragraphs
 from kindle_export.server import app
-from kindle_export.storage import BookWorkspace, analyze_page_image, atomic_write_json
+from kindle_export.storage import (
+    BookWorkspace,
+    analyze_page_image,
+    atomic_write_json,
+    document_fingerprint,
+    save_cover_image,
+)
 
 
 def _make_page_png(
@@ -99,7 +105,10 @@ def test_japanese_cross_page_merge_and_epub_validity(tmp_path: Path) -> None:
             page_name="page_0001.png",
             is_cover=True,
             detected_language="ja",
-            blocks=[],
+            blocks=[
+                OCRBlock(type="heading", level=1, text="カエルの楽園"),
+                OCRBlock(type="heading", level=2, text="百田尚樹"),
+            ],
         ).model_dump(),
     )
 
@@ -164,8 +173,10 @@ def test_japanese_cross_page_merge_and_epub_validity(tmp_path: Path) -> None:
 
     merged = merge_pages_into_document(ws)
     assert merged.cover_rel_path == "assets/cover.jpg"
+    assert merged.content_fingerprint
     assert (ws.root / merged.cover_rel_path).is_file()
     assert merged.merged_sentence_count == 1
+    assert all(block.text not in {"カエルの楽園", "百田尚樹"} for block in merged.blocks)
 
     prose_blocks = [b for b in merged.blocks if b.type == "paragraph"]
     assert len(prose_blocks) == 2
@@ -177,10 +188,34 @@ def test_japanese_cross_page_merge_and_epub_validity(tmp_path: Path) -> None:
     # Build Original EPUB and validate every XML/XHTML/OPF file inside the archive!
     epub_path = build_epub_file(ws, mode="original")
     assert epub_path.is_file()
+    assert epub_path.with_suffix(".json").is_file()
+    assert ws.status_summary()["editions"]["original"]["ready"] is True
+
+    save_cover_image(ws, _make_page_png(center_marker="UPDATED_COVER"))
+    assert ws.status_summary()["editions"]["original"]["ready"] is False
+    epub_path = build_epub_file(ws, mode="original")
+    assert ws.status_summary()["editions"]["original"]["ready"] is True
+
+    translated_blocks = [block.model_copy(deep=True) for block in merged.blocks]
+    translated_blocks[0].text = "Thiên đường của loài ếch"
+    translated = TranslatedDocument(
+        book_id=ws.book_id,
+        target_language="vi",
+        source_fingerprint=merged.content_fingerprint,
+        blocks=translated_blocks,
+    )
+    atomic_write_json(ws.translated_doc_path("vi"), translated.model_dump())
+    translated_epub = build_epub_file(ws, mode="translated", target_lang="vi")
+    assert translated_epub.is_file()
+    assert ws.status_summary()["editions"]["vi"]["ready"] is True
+    translated.blocks[0].text = "Nội dung bản dịch đã thay đổi"
+    atomic_write_json(ws.translated_doc_path("vi"), translated.model_dump())
+    assert ws.status_summary()["editions"]["vi"]["ready"] is False
 
     with zipfile.ZipFile(epub_path, "r") as zf:
         names = set(zf.namelist())
         assert "EPUB/images/cover.jpg" in names
+        assert "EPUB/cover.xhtml" in names
         assert any(n.startswith("EPUB/images/img_page_0003") for n in names)
 
         # Ensure every XML / XHTML / OPF / NCX parses strictly with ElementTree (zero XML breakage!)
@@ -199,6 +234,24 @@ def test_japanese_cross_page_merge_and_epub_validity(tmp_path: Path) -> None:
                     # Ensure stylesheet is linked ONLY ONCE
                     assert txt.count("style/main.css") == 1
         assert xhtml_checked == 1
+
+    merged.blocks[0].text = "Changed source title"
+    merged.content_fingerprint = document_fingerprint(merged.blocks)
+    atomic_write_json(ws.merged_path, merged.model_dump())
+    assert ws.status_summary()["editions"]["original"]["ready"] is False
+
+    stale_translation = TranslatedDocument(
+        book_id=ws.book_id,
+        target_language="vi",
+        source_fingerprint="stale-source-fingerprint",
+        blocks=merged.blocks,
+    )
+    atomic_write_json(ws.translated_doc_path("vi"), stale_translation.model_dump())
+    try:
+        build_epub_file(ws, mode="translated", target_lang="vi")
+        assert False, "Expected stale translation to be rejected"
+    except RuntimeError as exc:
+        assert "không khớp" in str(exc)
 
 
 def test_sentence_merge_edge_cases() -> None:
@@ -252,3 +305,41 @@ def test_web_extension_ingest_api_flow(tmp_path: Path, monkeypatch) -> None:
         assert dup_res["done"] is (dup_i == 3)
         # Ensure duplicate frames are NOT polluting saved pages!
         assert dup_res["total_pages"] == 2
+
+
+def test_cover_upload_is_shared_with_preview_and_survives_recapture(tmp_path: Path, monkeypatch) -> None:
+    import kindle_export.config as cfg
+    import kindle_export.server as srv
+
+    books_tmp = tmp_path / "books"
+    books_tmp.mkdir()
+    monkeypatch.setattr(cfg, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr(srv, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr("kindle_export.storage.BOOKS_DIR", books_tmp)
+    client = TestClient(app)
+
+    created = client.post("/api/books", json={"title": "Test Cover", "author": "Author"})
+    book_id = created.json()["book_id"]
+    uploaded = client.post(
+        f"/api/books/{book_id}/cover",
+        files={"file": ("cover.png", _make_page_png(center_marker="COVER"), "image/png")},
+    )
+    assert uploaded.status_code == 200
+
+    preview = client.get(f"/api/books/{book_id}/preview?mode=images").json()
+    assert preview["cover_url"] == uploaded.json()["cover_url"]
+    assert client.get(preview["cover_url"]).status_code == 200
+
+    workspace = BookWorkspace(books_tmp / book_id)
+    workspace.assets_dir.mkdir(parents=True, exist_ok=True)
+    (workspace.assets_dir / "cover.jpg").write_bytes(_make_page_png(center_marker="AUTO_COVER"))
+    atomic_write_json(workspace.translated_doc_path("vi"), {"book_id": book_id})
+    workspace.clear_pages_and_cache()
+    assert not workspace.translated_doc_path("vi").exists()
+    assert (workspace.assets_dir / "custom_cover.jpg").is_file()
+    assert (workspace.assets_dir / "cover.jpg").is_file()
+    atomic_write_json(workspace.translated_doc_path("vi"), {"book_id": book_id})
+    workspace.reset_for_full_recapture()
+    assert not workspace.translated_doc_path("vi").exists()
+    assert (workspace.assets_dir / "custom_cover.jpg").is_file()
+    assert (workspace.assets_dir / "cover.jpg").is_file()

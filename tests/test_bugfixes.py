@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from kindle_export.models import DocumentBlock
 from kindle_export.ocr_pipeline import _format_ocr_failure_summary
-from kindle_export.toc_utils import group_blocks_into_chapters, is_noise_heading
+from kindle_export.storage import document_fingerprint
+from kindle_export.toc_utils import (
+    _match_pub_toc_entry,
+    group_blocks_into_chapters,
+    is_noise_heading,
+)
 from kindle_export.translator import _collect_term_candidates, normalize_name_variants
 
 
@@ -50,6 +55,74 @@ def test_toc_drops_numbers_and_duplicate_titles():
     )
     titles = [t for t, _ in chapters]
     assert titles == ["Thiên đường của loài ếch", "Chương 1", "Chương 2"]
+
+
+def test_translated_toc_uses_publisher_chapter_boundaries():
+    source = [
+        _h(1, "カエルの楽園", page="page_0002.png"),
+        _h(9, "カエルの楽園", page="page_0003.png"),
+        _h(2, "第一章　旅立ち", page="page_0005.png"),
+        _h(3, "1", lvl=2, page="page_0005.png"),
+        _p(4, "Nội dung chương một " * 20),
+        _h(5, "第二章", page="page_0010.png"),
+        _p(6, "Nội dung chương hai " * 20),
+        _h(7, "エピローグ", page="page_0015.png"),
+        _p(8, "Lời kết " * 20),
+    ]
+    translated = [
+        block.model_copy(
+            update={
+                "text": {
+                    "カエルの楽園": "Thiên đường của loài ếch",
+                    "第一章　旅立ち": "Chương 1: Khởi hành",
+                    "第二章": "Chương 2",
+                    "エピローグ": "Lời kết",
+                }.get(block.text, block.text)
+            }
+        )
+        for block in source
+    ]
+    publisher_toc = [
+        {"label": "表紙"},
+        {"label": "カエルの楽園"},
+        {"label": "カエルの楽園"},
+        {"label": "第一章"},
+        {"label": "第二章"},
+        {"label": "エピローグ"},
+        {"label": "奥付"},
+    ]
+
+    chapters = group_blocks_into_chapters(
+        translated,
+        fallback_title="asin-b0873zp491",
+        book_title="カエルの楽園",
+        pub_title="カエルの楽園",
+        publisher_toc=publisher_toc,
+        source_blocks=source,
+    )
+
+    assert [title for title, _ in chapters] == [
+        "Thiên đường của loài ếch",
+        "Chương 1: Khởi hành",
+        "Chương 2",
+        "Lời kết",
+    ]
+
+
+def test_publisher_toc_does_not_use_ambiguous_substring_match():
+    blocks = [_h(1, "第一章の前書き"), _h(2, "第一章の本文", page="page_0002.png")]
+    assert _match_pub_toc_entry("第一章", blocks, {}, 0, set()) is None
+
+
+def test_publisher_toc_matches_chapter_marker_before_heading_title():
+    blocks = [_h(1, "第一章　旅立ち")]
+    assert _match_pub_toc_entry("第一章", blocks, {}, 0, set()) == 0
+
+
+def test_document_fingerprint_includes_page_position():
+    block = _h(1, "第一章　旅立ち", page="page_0005.png")
+    moved_block = block.model_copy(update={"source_pages": ["page_0006.png"]})
+    assert document_fingerprint([block]) != document_fingerprint([moved_block])
 
 
 def test_ocr_failure_summary_is_grouped():

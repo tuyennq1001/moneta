@@ -13,13 +13,14 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 from kindle_export.autopilot_web import (
+    BrowserProfileSessionManager,
     extract_render_tar_metadata,
     normalize_kindle_authors,
     parse_kindle_target,
 )
 from kindle_export.models import CachedPageOCR, OCRBlock
 from kindle_export.server import app
-from kindle_export.storage import BookWorkspace, atomic_write_json
+from kindle_export.storage import BookWorkspace, atomic_write_json, save_cover_image
 
 
 def _sample_png_bytes(label: str) -> bytes:
@@ -51,6 +52,61 @@ def test_parse_kindle_target_variants() -> None:
 
     with pytest.raises(ValueError):
         parse_kindle_target("https://example.com/no-book-here")
+
+
+def test_browser_profile_session_manager_tracks_owner_and_stop_request() -> None:
+    import threading
+
+    manager = BrowserProfileSessionManager()
+    stop_event = threading.Event()
+    token, active_event = manager.acquire(
+        {
+            "operation": "autopilot_capture",
+            "label": "Lấy trang Kindle B0873ZP491",
+            "book_id": "asin-b0873zp491",
+            "asin": "B0873ZP491",
+            "job_id": "test-job",
+        },
+        stop_event,
+    )
+    try:
+        status = manager.status()
+        assert status["active"] is True
+        assert status["owner"]["job_id"] == "test-job"
+        assert status["stop_requested"] is False
+
+        result = manager.request_stop()
+        assert result["stopping"] is True
+        assert active_event.is_set()
+        assert manager.status()["stop_requested"] is True
+        with pytest.raises(RuntimeError, match="Lấy trang Kindle B0873ZP491"):
+            manager.acquire({"label": "Tác vụ thứ hai"})
+    finally:
+        manager.release(token)
+
+    assert manager.status()["active"] is False
+
+
+def test_stop_shared_kindle_browser_api_signals_current_session() -> None:
+    import kindle_export.autopilot_web as aw
+
+    token, active_event = aw._acquire_browser_lock(
+        operation="test_capture",
+        label="Lấy trang Kindle B0873ZP491",
+        book_id="asin-b0873zp491",
+        asin="B0873ZP491",
+        job_id="test-stop-job",
+    )
+    try:
+        response = TestClient(app).post("/api/kindle-browser/stop")
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["stop_requested"] is True
+        assert payload["owner"]["job_id"] == "test-stop-job"
+        assert active_event.is_set()
+        assert payload["browser_session"]["stop_requested"] is True
+    finally:
+        aw._release_browser_lock(token)
 
 
 def test_normalize_authors_cjk_and_latin() -> None:
@@ -110,6 +166,7 @@ def test_autopilot_api_end_to_end_mocked(tmp_path: Path, monkeypatch) -> None:
         workspace.ensure_dirs()
         (workspace.pages_dir / "page_0001.png").write_bytes(_sample_png_bytes("Page 1"))
         (workspace.pages_dir / "page_0002.png").write_bytes(_sample_png_bytes("Page 2"))
+        save_cover_image(workspace, _sample_png_bytes("Cover"))
         atomic_write_json(
             workspace.cache_dir / "publisher_meta.json",
             {
@@ -163,6 +220,7 @@ def test_autopilot_api_end_to_end_mocked(tmp_path: Path, monkeypatch) -> None:
     payload = resp.json()
     assert payload["book_id"] == "asin-b0873zp491"
     job_id = payload["job"]["job_id"]
+    assert payload["job"]["request"]["kindle_input"].startswith("https://read.amazon.co.jp/")
 
     # Wait for background job completion
     final_job = None
@@ -176,6 +234,10 @@ def test_autopilot_api_end_to_end_mocked(tmp_path: Path, monkeypatch) -> None:
 
     assert final_job is not None
     assert final_job["status"] == "completed", final_job
+    book_status = client.get("/api/books/asin-b0873zp491").json()
+    assert book_status["last_autopilot_request"]["kindle_input"].startswith(
+        "https://read.amazon.co.jp/"
+    )
     epub_name = final_job["output_epub"]
     assert epub_name.endswith(".epub")
 
@@ -188,3 +250,43 @@ def test_autopilot_api_end_to_end_mocked(tmp_path: Path, monkeypatch) -> None:
         ET.fromstring(opf_text.encode("utf-8"))
         assert "カエルの楽園" in opf_text
         assert "百田尚樹" in opf_text
+
+
+def test_amazon_library_sync_runs_as_visible_background_job(tmp_path: Path, monkeypatch) -> None:
+    import kindle_export.server as srv
+
+    cache_path = tmp_path / "kindle_library.json"
+    monkeypatch.setattr(srv, "KINDLE_LIBRARY_CACHE", cache_path)
+
+    def _fake_sync(domain: str, **kwargs):
+        assert kwargs["job_id"]
+        assert kwargs["stop_event"] is not None
+        kwargs["progress_cb"]({"phase": "library", "message": "Đang đọc kệ Kindle…"})
+        books = [
+            {
+                "asin": "B0873ZP491",
+                "title": "Thiên đường của loài ếch",
+                "domain": domain,
+            }
+        ]
+        atomic_write_json(cache_path, {"domain": domain, "books": books})
+        return books
+
+    monkeypatch.setattr(srv, "sync_kindle_library", _fake_sync)
+    client = TestClient(app)
+    response = client.post("/api/amazon/library", json={"domain": "read.amazon.co.jp"})
+    assert response.status_code == 200
+    job = response.json()
+    assert job["job_type"] == "amazon_library_sync"
+
+    final = job
+    for _ in range(50):
+        final = client.get(f"/api/jobs/{job['job_id']}").json()
+        if final["status"] in ("completed", "failed", "stopped"):
+            break
+        time.sleep(0.05)
+
+    assert final["status"] == "completed", final
+    status = client.get("/api/amazon/status").json()
+    assert status["library_job"]["job_id"] == job["job_id"]
+    assert status["library"]["books"][0]["asin"] == "B0873ZP491"
