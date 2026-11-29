@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Moneta</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">📚</div>
+        <div>
+          <div class="brand-title-row">
+            <div class="brand-title">Moneta</div>
+            <span id="environmentBadge" class="environment-badge" hidden>DEV</span>
+          </div>
+          <div class="brand-sub">Xuất &amp; dịch sách Kindle</div>
+        </div>
+      </div>
+
+      <button id="navNewBookBtn" class="btn btn-primary btn-block">+ Xuất sách mới</button>
+
+      <div class="sidebar-section-label">Thư viện sách</div>
+      <div id="bookList" class="book-list"></div>
+
+      <div class="sidebar-footer">
+        <div class="status-rows">
+          <button id="quickAmazonBtn" type="button" class="status-chip-row" title="Quản lý đăng nhập Amazon">
+            <span id="amazonDot" class="dot warn"></span>
+            <span id="amazonLabel">Amazon: Chưa đăng nhập</span>
+          </button>
+          <button id="quickAiBtn" type="button" class="status-chip-row" title="Quản lý gói Subscribe &amp; API Key">
+            <span id="aiDot" class="dot warn"></span>
+            <span id="aiLabel">AI: Chưa kết nối</span>
+          </button>
+        </div>
+        <button id="openSettingsBtn" type="button" class="btn btn-secondary btn-sm" title="Cài đặt">⚙️</button>
+      </div>
+    </aside>
+
+    <!-- Main Content Area (3 mutually exclusive views) -->
+    <main class="main-panel">
+      <!-- Global Missing AI Warning Banner -->
+      <section id="missingAiBanner" class="card banner-warn" style="display:none;">
+        <div>
+          <strong id="missingAiTitle">⚠️ Đã sẵn sàng tải sách từ Amazon nhưng chưa kết nối AI</strong>
+          <p id="missingAiDesc" class="banner-desc">Bạn vẫn có thể tải trang sách về máy trước, rồi đăng nhập Gemini / ChatGPT (hoặc nhập API Key) để tạo .EPUB sau.</p>
+        </div>
+        <div class="banner-actions">
+          <button id="bannerLoginGeminiBtn" type="button" class="btn btn-primary btn-sm">🔑 Đăng nhập Gemini</button>
+          <button id="bannerLoginChatgptBtn" type="button" class="btn btn-secondary btn-sm">💬 Đăng nhập ChatGPT</button>
+          <button id="bannerSettingsBtn" type="button" class="btn btn-secondary btn-sm">Nhập API Key</button>
+        </div>
+      </section>
+
+      <!-- VIEW A: NEW BOOK / AUTOPILOT -->
+      <section id="viewNew" class="view-section">
+        <div class="card hero-card">
+          <div class="hero-header">
+            <div>
+              <h2>Xuất sách Kindle sang .EPUB</h2>
+              <p class="muted-text">Dán link sách hoặc chọn từ tủ sách Amazon — app tự động lấy trang, dịch (nếu chọn) và đóng gói .EPUB chuẩn Kindle.</p>
+            </div>
+          </div>
+
+          <div class="url-row">
+            <input id="autoKindleInput" type="text" placeholder="Dán link sách Kindle hoặc mã ASIN (VD: https://read.amazon.co.jp/?asin=B0873ZP491)" />
+            <button id="toggleShelfBtn" type="button" class="btn btn-secondary">📚 Tủ sách</button>
+          </div>
+
+          <!-- Collapsible Amazon Shelf Panel -->
+          <div id="shelfPanel" class="shelf-panel" style="display:none;">
+            <div class="shelf-top">
+              <select id="autoDomainSelect">
+                <option value="read.amazon.co.jp">🇯🇵 read.amazon.co.jp (Nhật)</option>
+                <option value="read.amazon.com">🇺🇸 read.amazon.com (Quốc tế)</option>
+              </select>
+              <button id="amazonLoginBtn" type="button" class="btn btn-secondary btn-sm">🔑 Đăng nhập Amazon</button>
+              <button id="amazonLibraryBtn" type="button" class="btn btn-secondary btn-sm">🔄 Quét kệ sách</button>
+            </div>
+            <select id="libraryBookSelect" style="display:none;">
+              <option value="">— Chọn nhanh sách từ kệ Amazon của bạn —</option>
+            </select>
+            <div id="autoLoginHint" class="muted-text"></div>
+          </div>
+
+          <!-- Two-step Workflow: Original First, Optional Translation -->
+          <div class="workflow-box">
+            <div class="workflow-step base-step">
+              <div class="step-left">
+                <span class="step-check">✓</span>
+                <div>
+                  <strong>1. Lấy Bản gốc (.EPUB)</strong>
+                  <p class="muted-text">Tự động tua về Trang bìa, lấy trọn bộ trang sách và tạo file .EPUB gốc trước tiên.</p>
+                </div>
+              </div>
+              <span class="step-badge">Luôn thực hiện</span>
+            </div>
+
+            <div class="workflow-step translate-step">
+              <div class="step-row-top">
+                <div>
+                  <strong>2. Dịch luôn sau khi lấy xong bản gốc?</strong>
+                  <p class="muted-text">Tùy chọn dịch tiếp sang ngôn ngữ khác ngay khi Bản gốc hoàn tất.</p>
+                </div>
+                <div class="translate-toggle-pills">
+                  <button type="button" class="tr-opt-btn active" data-translate="no">Không (Chỉ lấy bản gốc)</button>
+                  <button type="button" class="tr-opt-btn" data-translate="yes">Có, dịch luôn</button>
+                </div>
+              </div>
+
+              <div id="newTranslateLangPanel" class="translate-lang-panel" style="display:none;">
+                <label>Chọn ngôn ngữ muốn dịch sang</label>
+                <div class="segmented-control" id="newTargetLangGroup">
+                  <button type="button" class="lang-pill active" data-lang="vi">🇻🇳 Tiếng Việt</button>
+                  <button type="button" class="lang-pill" data-lang="en">🇬🇧 Tiếng Anh</button>
+                  <button type="button" class="lang-pill" data-lang="ja">🇯🇵 Tiếng Nhật</button>
+                </div>
+                <p id="newLangHint" class="muted-text" style="margin-top:6px;">
+                  Phụ thuộc ngôn ngữ gốc của sách (nếu trùng ngôn ngữ gốc, hệ thống sẽ giữ nguyên bản gốc).
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Kindle Pacing Profile (Anti-rate-limit protection) -->
+          <div class="pacing-box">
+            <div class="pacing-top">
+              <label style="margin:0;">Nhịp lật trang bảo vệ tài khoản</label>
+              <span id="todayQuotaBadge" class="quota-badge" style="display:none;"></span>
+            </div>
+            <div class="segmented-control" id="speedProfileGroup">
+              <button type="button" class="speed-pill active" data-speed="safe">🛡️ An toàn (Khuyên dùng)</button>
+              <button type="button" class="speed-pill" data-speed="balanced">⚖️ Trung bình</button>
+              <button type="button" class="speed-pill" data-speed="fast">⚡ Nhanh (Test ngắn)</button>
+            </div>
+            <p id="speedProfileHint" class="muted-text" style="margin-top:6px;">
+              🛡️ 2.2–4.8s/trang + tự nghỉ 8–15s mỗi 25–40 trang; vừa lật vừa đọc chữ ngầm nên vẫn nhanh &amp; đọc thử được ngay.
+            </p>
+          </div>
+
+          <!-- AI Picker + Primary Action -->
+          <div class="action-bar">
+            <div class="ai-select-wrap">
+              <label>Công cụ AI xử lý</label>
+              <select id="autoProviderSelect">
+                <option value="gemini_sub">✨ Gemini Subscribe (Không cần API Key)</option>
+                <option value="chatgpt_sub">💬 ChatGPT Subscribe (Codex Sign-in)</option>
+                <option value="openai">🔑 OpenAI API Key (gpt-6-luna)</option>
+                <option value="gemini">🔑 Google Gemini API Key</option>
+              </select>
+            </div>
+            <button id="autoRunBtn" type="button" class="btn btn-primary btn-lg">⚡ Xuất ra .EPUB</button>
+          </div>
+
+          <!-- Advanced Collapsible Options (no Chrome Extension clutter) -->
+          <details class="advanced-details">
+            <summary>Tùy chọn nâng cao (Giới hạn trang test, App Kindle Mac, tải ảnh sẵn)</summary>
+            <div class="advanced-body">
+              <div class="form-grid-3">
+                <div>
+                  <label>Chiều lật trang</label>
+                  <select id="autoDirectionSelect">
+                    <option value="auto">🤖 Tự động theo ngôn ngữ</option>
+                    <option value="left">⬅️ Trái (Sách Nhật dọc)</option>
+                    <option value="right">➡️ Phải (Sách ngang)</option>
+                  </select>
+                </div>
+                <div>
+                  <label>Giới hạn số trang lấy</label>
+                  <input id="autoMaxPages" type="number" value="1000" min="1" max="5000" />
+                </div>
+                <div class="checkbox-align">
+                  <label class="checkbox-label">
+                    <input id="autoHeadlessCheck" type="checkbox" />
+                    Chạy ẩn cửa sổ trình duyệt
+                  </label>
+                </div>
+              </div>
+              <div class="alt-sources-row">
+                <span class="muted-text">Hoặc tạo sách thủ công không qua Kindle Web:</span>
+                <button id="createManualMacBtn" type="button" class="btn btn-secondary btn-sm">💻 Tạo sách chụp từ App Kindle Mac / Ảnh sẵn</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- VIEW B: BOOK DETAIL -->
+      <section id="viewDetail" class="view-section" style="display:none;">
+        <!-- Book Header -->
+        <header class="card detail-header">
+          <div id="detailTitleDisplay" class="detail-title-wrap">
+            <div class="detail-title-row">
+              <h2 id="detailTitleText">Tên sách</h2>
+              <button id="editMetaToggleBtn" type="button" class="btn-icon" title="Sửa thông tin">✎ Sửa</button>
+            </div>
+            <p id="detailSubtext" class="muted-text"></p>
+          </div>
+
+          <div id="detailMetaEdit" class="detail-meta-edit" style="display:none;">
+            <input id="editBookTitle" type="text" placeholder="Tên sách" />
+            <input id="editBookAuthor" type="text" placeholder="Tác giả" />
+            <select id="editBookDirection">
+              <option value="left">⬅️ Trái (Nhật dọc)</option>
+              <option value="right">➡️ Phải (Ngang)</option>
+            </select>
+            <button id="saveMetaBtn" type="button" class="btn btn-primary btn-sm">Lưu</button>
+            <button id="cancelEditMetaBtn" type="button" class="btn btn-secondary btn-sm">Hủy</button>
+          </div>
+
+          <div class="detail-header-actions">
+            <button id="openReaderBtn" type="button" class="btn btn-secondary">👁 Đọc thử</button>
+            <button id="deleteBookBtn" type="button" class="btn btn-danger-outline btn-sm">🗑 Xóa</button>
+          </div>
+        </header>
+
+        <!-- Live Job Progress Banner -->
+        <section id="jobPanel" class="card job-card" style="display:none;">
+          <div class="job-top">
+            <div class="job-status-line">
+              <span id="jobStatusBadge" class="status-pill running">Đang chạy</span>
+              <strong id="jobMessage">Đang xử lý...</strong>
+            </div>
+            <div class="job-actions">
+              <span id="jobTokenBadge" class="token-badge">0 tokens</span>
+              <button id="livePreviewWhileRunningBtn" type="button" class="btn btn-secondary btn-sm">👁 Đọc thử phần đã xong</button>
+              <button id="resumeJobBtn" type="button" class="btn btn-primary btn-sm" style="display:none;" title="Chạy tiếp từ chỗ đã dừng. Phần đã xử lý/dịch xong được giữ nguyên, không tốn thêm.">▶ Tiếp tục</button>
+              <button id="stopJobBtn" type="button" class="btn btn-danger btn-sm">⏹ Dừng</button>
+            </div>
+          </div>
+          <div class="progress-track">
+            <div id="jobProgressBar" class="progress-fill" style="width:0%"></div>
+          </div>
+          <details class="job-logs-wrap">
+            <summary>Xem nhật ký chi tiết</summary>
+            <pre id="jobLogs" class="job-logs"></pre>
+          </details>
+        </section>
+
+        <!-- Partial Capture Banner (State 1: incomplete capture) -->
+        <section id="partialBanner" class="card banner-warn" style="display:none;">
+          <div>
+            <strong id="partialTitle">⏸ Sách chưa lấy đủ trang</strong>
+            <p class="banner-desc">Hãy lấy nốt các trang còn lại để hoàn tất Bản gốc trước khi dịch sang ngôn ngữ khác.</p>
+          </div>
+          <div class="banner-actions">
+            <button id="resumeCaptureBtn" type="button" class="btn btn-primary btn-sm">▶ Lấy nốt các trang còn lại</button>
+            <button id="partialViewImagesBtn" type="button" class="btn btn-secondary btn-sm">👁 Xem trang hiện có</button>
+          </div>
+        </section>
+
+        <!-- Editions Matrix -->
+        <section class="card">
+          <div class="matrix-header">
+            <div>
+              <h3>Các phiên bản sách (.EPUB)</h3>
+              <p class="muted-text">Hoàn tất Bản gốc trước, sau đó có thể dịch sang các ngôn ngữ phù hợp với sách.</p>
+            </div>
+            <div class="matrix-tools">
+              <select id="detailProviderSelect" class="select-sm">
+                <option value="gemini_sub">✨ Gemini Subscribe</option>
+                <option value="chatgpt_sub">💬 ChatGPT Subscribe</option>
+                <option value="openai">🔑 OpenAI API</option>
+                <option value="gemini">🔑 Gemini API</option>
+              </select>
+              <a id="sendToKindleLink" href="https://www.amazon.co.jp/sendtokindle" target="_blank" rel="noreferrer" class="send-kindle-link">📤 Gửi sang Kindle ↗</a>
+            </div>
+          </div>
+
+          <div id="editionsMatrix" class="editions-matrix"></div>
+        </section>
+
+        <!-- Optional Manual Capture / Upload -->
+        <details id="manualCaptureDetails" class="card advanced-card">
+          <summary>Thêm trang từ App Kindle Mac hoặc tải ảnh chụp sẵn</summary>
+          <div class="manual-grid">
+            <div class="manual-box">
+              <h4>💻 Chụp từ Amazon Kindle Mac</h4>
+              <div class="form-grid-3">
+                <div>
+                  <label>Tối đa (trang)</label>
+                  <input id="macMaxPages" type="number" value="1000" min="1" max="5000" />
+                </div>
+                <div>
+                  <label>Độ trễ (giây)</label>
+                  <input id="macDelay" type="number" value="1.2" step="0.1" min="0.4" max="10" />
+                </div>
+                <div>
+                  <label>Màn hình số</label>
+                  <input id="macDisplay" type="number" value="1" min="1" max="4" />
+                </div>
+              </div>
+              <div class="inline-controls">
+                <label class="checkbox-label">
+                  <input id="macResume" type="checkbox" checked />
+                  Lấy nối tiếp trang đã có
+                </label>
+                <div class="btn-group">
+                  <button id="macQuickTestBtn" type="button" class="btn btn-secondary btn-sm">Thử 5 trang</button>
+                  <button id="macStartBtn" type="button" class="btn btn-primary btn-sm">▶ Chụp Kindle Mac</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="manual-box">
+              <h4>📁 Tải ảnh trang sách sẵn có</h4>
+              <div class="upload-bar">
+                <input id="uploadInput" type="file" accept="image/png,image/jpeg,image/webp" multiple />
+                <button id="uploadBtn" type="button" class="btn btn-secondary btn-sm">Tải ảnh lên</button>
+              </div>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- VIEW C: IN-APP READER (LIVE PREVIEW) -->
+      <section id="viewReader" class="view-section" style="display:none;">
+        <div class="reader-toolbar card">
+          <div class="reader-left">
+            <button id="readerBackBtn" type="button" class="btn btn-secondary btn-sm">← Quay lại</button>
+            <div class="reader-book-info">
+              <strong id="readerBookTitle">Tên sách</strong>
+              <span id="readerPartialPill" class="status-pill running" style="display:none;">Đang cập nhật</span>
+            </div>
+          </div>
+
+          <div class="reader-modes">
+            <button type="button" class="rmode-btn" data-rmode="images">🖼 Ảnh trang</button>
+            <button type="button" class="rmode-btn" data-rmode="original">📖 Bản gốc</button>
+            <button type="button" class="rmode-btn" data-rmode="vi">🇻🇳 Tiếng Việt</button>
+            <button type="button" class="rmode-btn" data-rmode="en">🇬🇧 Tiếng Anh</button>
+            <button type="button" class="rmode-btn" data-rmode="ja">🇯🇵 Tiếng Nhật</button>
+          </div>
+
+          <div class="reader-right">
+            <button id="readerLayoutBtn" type="button" class="btn btn-secondary btn-sm" title="Chuyển giữa đọc ngang (lật trang) và cuộn dọc">📖 Đọc ngang</button>
+            <button id="readerSpreadBtn" type="button" class="btn btn-secondary btn-sm" title="Chuyển 1 trang hoặc 2 trang song song">1 trang</button>
+            <button id="readerFontMinusBtn" type="button" class="btn btn-secondary btn-sm">A-</button>
+            <button id="readerFontPlusBtn" type="button" class="btn btn-secondary btn-sm">A+</button>
+            <button id="readerRefreshBtn" type="button" class="btn btn-secondary btn-sm" title="Làm mới nội dung mới nhất">🔄</button>
+            <a id="readerDownloadBtn" class="btn btn-primary btn-sm" href="#" download style="display:none;">⬇️ Lưu .EPUB</a>
+          </div>
+        </div>
+
+        <div id="readerPartialNotice" class="reader-notice" style="display:none;"></div>
+
+        <!-- Text Reader Shell -->
+        <div id="readerTextShell" class="reader-text-shell card" style="display:none;">
+          <aside id="readerTocSidebar" class="reader-toc"></aside>
+          <div class="reader-stage-column">
+            <div id="readerPageViewport" class="reader-viewport reader-viewport--horizontal">
+              <button id="readerTapPrev" type="button" class="reader-tap-zone left" title="Trang trước (←)" aria-label="Trang trước">‹</button>
+              <div id="readerPageViewportInner" class="reader-viewport-inner">
+                <article id="readerPageContent" class="reader-page"></article>
+              </div>
+              <button id="readerTapNext" type="button" class="reader-tap-zone right" title="Trang sau (→)" aria-label="Trang sau">›</button>
+            </div>
+            <div id="readerPageNav" class="reader-page-nav">
+              <button id="readerPrevPageBtn" type="button" class="btn btn-secondary btn-sm">◀ Trang trước</button>
+              <div class="reader-page-meta">
+                <span id="readerPageIndicator" class="reader-page-indicator">Trang 1 / 1</span>
+                <div class="reader-page-progress-track">
+                  <div id="readerPageProgressFill" class="reader-page-progress-fill" style="width:0%"></div>
+                </div>
+              </div>
+              <button id="readerNextPageBtn" type="button" class="btn btn-secondary btn-sm">Trang sau ▶</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Image Reader Shell -->
+        <div id="readerImagesShell" class="reader-images-shell card" style="display:none;">
+          <div class="img-nav-bar">
+            <button id="imgPrevBtn" type="button" class="btn btn-secondary btn-sm">◀ Trang trước</button>
+            <select id="imgPageSelect"></select>
+            <button id="imgNextBtn" type="button" class="btn btn-secondary btn-sm">Trang sau ▶</button>
+          </div>
+          <div class="img-stage">
+            <img id="readerMainImg" src="" alt="Trang sách" />
+          </div>
+          <div id="readerThumbStrip" class="thumb-strip"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Create Manual Book Modal -->
+  <div id="newBookModal" class="modal-backdrop" style="display:none;">
+    <div class="modal">
+      <h3>Tạo dự án sách thủ công</h3>
+      <label>Tên sách</label>
+      <input id="newBookTitle" type="text" placeholder="Ví dụ: カエルの楽園" />
+      <label>Tác giả</label>
+      <input id="newBookAuthor" type="text" placeholder="Ví dụ: 百田尚樹" />
+      <label>Chiều lật trang</label>
+      <select id="newBookDirection">
+        <option value="left">⬅️ Lật sang Trái (Sách tiếng Nhật chữ dọc)</option>
+        <option value="right">➡️ Lật sang Phải (Sách tiếng Anh / chữ ngang)</option>
+      </select>
+      <div class="modal-actions">
+        <button id="cancelNewBookBtn" type="button" class="btn btn-secondary">Hủy</button>
+        <button id="confirmNewBookBtn" type="button" class="btn btn-primary">Tạo sách</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal-backdrop" style="display:none;">
+    <div class="modal modal-wide">
+      <h3>⚙️ Cài đặt Tài khoản &amp; Công cụ AI</h3>
+
+      <div class="form-grid-2">
+        <div>
+          <label>Công cụ AI mặc định</label>
+          <select id="setProvider">
+            <option value="gemini_sub">✨ Gemini Subscribe (Không cần API Key)</option>
+            <option value="chatgpt_sub">💬 ChatGPT Subscribe (Codex Sign-in)</option>
+            <option value="openai">🔑 OpenAI API Key</option>
+            <option value="gemini">🔑 Google Gemini API Key</option>
+          </select>
+        </div>
+        <div>
+          <label>Tốc độ xử lý song song (API Key)</label>
+          <input id="setOcrWorkers" type="number" min="1" max="16" value="6" />
+        </div>
+      </div>
+
+      <hr class="divider" />
+      <h4>Tài khoản Amazon Kindle</h4>
+      <div class="inline-controls" style="margin-top:0;">
+        <span id="setAmazonStatus" class="muted-text"></span>
+        <div class="btn-group">
+          <button id="setLoginAmazonJpBtn" type="button" class="btn btn-secondary btn-sm">🇯🇵 Đăng nhập Amazon JP</button>
+          <button id="setLoginAmazonComBtn" type="button" class="btn btn-secondary btn-sm">🇺🇸 Đăng nhập Amazon.com</button>
+        </div>
+      </div>
+
+      <hr class="divider" />
+      <h4>Gói Subscribe (Không cần API Key)</h4>
+      <div class="form-grid-2">
+        <div>
+          <label>Model Gemini Subscribe</label>
+          <input id="setGeminiSubModel" type="text" value="gemini-4-hydrogen-low" />
+          <div class="sub-login-row">
+            <span id="setGeminiSubStatus" class="muted-text"></span>
+            <button id="loginGeminiSubBtn" type="button" class="btn btn-secondary btn-sm">Mở Gemini App</button>
+          </div>
+        </div>
+        <div>
+          <label>Model ChatGPT Subscribe (để trống = mặc định)</label>
+          <input id="setChatgptSubModel" type="text" placeholder="Mặc định tài khoản ChatGPT" />
+          <div class="sub-login-row">
+            <span id="setChatgptSubStatus" class="muted-text"></span>
+            <button id="loginChatgptSubBtn" type="button" class="btn btn-secondary btn-sm">Đăng nhập ChatGPT</button>
+          </div>
+        </div>
+      </div>
+
+      <hr class="divider" />
+      <details>
+        <summary class="advanced-summary">Cấu hình API Key (tùy chọn nếu không dùng gói Subscribe)</summary>
+        <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
+          <label>OPENAI_API_KEY</label>
+          <input id="setOpenaiKey" type="password" placeholder="sk-..." autocomplete="off" />
+          <div class="form-grid-2">
+            <div>
+              <label>OpenAI Model đọc sách</label>
+              <input id="setOpenaiOcrModel" type="text" value="gpt-6-luna" />
+            </div>
+            <div>
+              <label>OpenAI Model dịch</label>
+              <input id="setOpenaiTranslateModel" type="text" value="gpt-6-luna" />
+            </div>
+          </div>
+          <label>OPENAI_BASE_URL (tùy chọn)</label>
+          <input id="setOpenaiBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
+
+          <label>GEMINI_API_KEY</label>
+          <input id="setGeminiKey" type="password" placeholder="AIza..." autocomplete="off" />
+          <div class="form-grid-2">
+            <div>
+              <label>Gemini Model đọc sách</label>
+              <input id="setGeminiOcrModel" type="text" value="gemini-3-flash-preview" />
+            </div>
+            <div>
+              <label>Gemini Model dịch</label>
+              <input id="setGeminiTranslateModel" type="text" value="gemini-3-flash-preview" />
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <div class="modal-actions">
+        <button id="cancelSettingsBtn" type="button" class="btn btn-secondary">Đóng</button>
+        <button id="saveSettingsBtn" type="button" class="btn btn-primary">Lưu cài đặt</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

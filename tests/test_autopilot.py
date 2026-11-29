@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+import json
+import tarfile
+import time
+import zipfile
+from io import BytesIO
+from pathlib import Path
+from xml.etree import ElementTree as ET
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+from kindle_export.autopilot_web import (
+    extract_render_tar_metadata,
+    normalize_kindle_authors,
+    parse_kindle_target,
+)
+from kindle_export.models import CachedPageOCR, OCRBlock
+from kindle_export.server import app
+from kindle_export.storage import BookWorkspace, atomic_write_json
+
+
+def _sample_png_bytes(label: str) -> bytes:
+    img = Image.new("RGB", (800, 1000), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    d.text((100, 100), label, fill=(0, 0, 0))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_parse_kindle_target_variants() -> None:
+    assert parse_kindle_target(
+        "https://read.amazon.co.jp/?asin=B0873ZP491&_encoding=UTF8&ref=dbs_p_ebk_r00"
+    ) == ("read.amazon.co.jp", "B0873ZP491")
+
+    assert parse_kindle_target(
+        "https://www.amazon.co.jp/dp/b0873zp491/ref=sr_1_1"
+    ) == ("read.amazon.co.jp", "B0873ZP491")
+
+    assert parse_kindle_target(
+        "https://read.amazon.com/?asin=B0819W19WD"
+    ) == ("read.amazon.com", "B0819W19WD")
+
+    assert parse_kindle_target("B0873ZP491", default_domain="read.amazon.co.jp") == (
+        "read.amazon.co.jp",
+        "B0873ZP491",
+    )
+
+    with pytest.raises(ValueError):
+        parse_kindle_target("https://example.com/no-book-here")
+
+
+def test_normalize_authors_cjk_and_latin() -> None:
+    assert normalize_kindle_authors(["百田, 尚樹"]) == "百田尚樹"
+    assert normalize_kindle_authors(["Reynolds, Alastair"]) == "Alastair Reynolds"
+    assert (
+        normalize_kindle_authors(["Reynolds, Alastair:Smith, John"])
+        == "Alastair Reynolds, John Smith"
+    )
+    assert normalize_kindle_authors([]) == "Unknown"
+
+
+def test_extract_render_tar_metadata() -> None:
+    buf = BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        meta_bytes = json.dumps(
+            {
+                "bookTitle": "カエルの楽園",
+                "authors": ["百田, 尚樹"],
+                "lang": "ja",
+                "firstPositionId": 100,
+                "lastPositionId": 5000,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        ti_meta = tarfile.TarInfo(name="./metadata.json")
+        ti_meta.size = len(meta_bytes)
+        tf.addfile(ti_meta, BytesIO(meta_bytes))
+
+        toc_bytes = json.dumps(
+            [{"label": "第一章", "tocPositionId": 120}]
+        ).encode("utf-8")
+        ti_toc = tarfile.TarInfo(name="toc.json")
+        ti_toc.size = len(toc_bytes)
+        tf.addfile(ti_toc, BytesIO(toc_bytes))
+
+    parsed = extract_render_tar_metadata(buf.getvalue())
+    assert parsed["title"] == "カエルの楽園"
+    assert parsed["author"] == "百田尚樹"
+    assert parsed["lang"] == "ja"
+    assert parsed["first_position"] == 100
+    assert parsed["last_position"] == 5000
+    assert len(parsed["toc"]) == 1
+
+
+def test_autopilot_api_end_to_end_mocked(tmp_path: Path, monkeypatch) -> None:
+    import kindle_export.config as cfg
+    import kindle_export.server as srv
+
+    books_tmp = tmp_path / "books"
+    books_tmp.mkdir()
+    monkeypatch.setattr(cfg, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr(srv, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr("kindle_export.storage.BOOKS_DIR", books_tmp)
+
+    def _fake_capture(workspace: BookWorkspace, asin: str, **kwargs):
+        workspace.ensure_dirs()
+        (workspace.pages_dir / "page_0001.png").write_bytes(_sample_png_bytes("Page 1"))
+        (workspace.pages_dir / "page_0002.png").write_bytes(_sample_png_bytes("Page 2"))
+        atomic_write_json(
+            workspace.cache_dir / "publisher_meta.json",
+            {
+                "title": "カエルの楽園",
+                "author": "百田尚樹",
+                "lang": "ja",
+            },
+        )
+        return {"stopped": False, "saved_pages": 2, "total_pages": 2}
+
+    def _fake_ocr(workspace: BookWorkspace, settings, **kwargs):
+        from kindle_export.ocr_pipeline import merge_pages_into_document
+
+        for idx, text in enumerate(
+            ["沼に集まったカエルたちは叫んだ。", "平和は守られるのだろうか。"], start=1
+        ):
+            p = workspace.pages_dir / f"page_{idx:04d}.png"
+            atomic_write_json(
+                workspace.ocr_cache_path(p),
+                CachedPageOCR(
+                    page_name=p.name,
+                    is_cover=False,
+                    detected_language="ja",
+                    blocks=[
+                        OCRBlock(type="heading", level=1, text="第一章")
+                        if idx == 1
+                        else OCRBlock(type="paragraph", text=text),
+                        *(
+                            [OCRBlock(type="paragraph", text=text)]
+                            if idx == 1
+                            else []
+                        ),
+                    ],
+                ).model_dump(),
+            )
+        return merge_pages_into_document(workspace)
+
+    monkeypatch.setattr(srv, "run_web_autopilot_capture", _fake_capture)
+    monkeypatch.setattr(srv, "run_ocr_pipeline", _fake_ocr)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/autopilot/run",
+        json={
+            "kindle_input": "https://read.amazon.co.jp/?asin=B0873ZP491&_encoding=UTF8",
+            "mode": "original",
+            "max_pages": 5,
+        },
+    )
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["book_id"] == "asin-b0873zp491"
+    job_id = payload["job"]["job_id"]
+
+    # Wait for background job completion
+    final_job = None
+    for _ in range(50):
+        jr = client.get(f"/api/jobs/{job_id}")
+        assert jr.status_code == 200
+        final_job = jr.json()
+        if final_job["status"] in ("completed", "failed", "stopped"):
+            break
+        time.sleep(0.05)
+
+    assert final_job is not None
+    assert final_job["status"] == "completed", final_job
+    epub_name = final_job["output_epub"]
+    assert epub_name.endswith(".epub")
+
+    epub_path = books_tmp / "asin-b0873zp491" / "exports" / epub_name
+    assert epub_path.is_file()
+    with zipfile.ZipFile(epub_path, "r") as zf:
+        opf_names = [n for n in zf.namelist() if n.endswith(".opf")]
+        assert opf_names
+        opf_text = zf.read(opf_names[0]).decode("utf-8")
+        ET.fromstring(opf_text.encode("utf-8"))
+        assert "カエルの楽園" in opf_text
+        assert "百田尚樹" in opf_text

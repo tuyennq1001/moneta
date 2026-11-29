@@ -1,0 +1,446 @@
+from __future__ import annotations
+
+import time
+from io import BytesIO
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+from kindle_export.capture_mac import PageIngestTracker
+from kindle_export.models import CachedPageOCR, DocumentBlock, OCRBlock, TranslatedDocument
+from kindle_export.server import app
+from kindle_export.storage import BookWorkspace, atomic_write_json
+
+
+def _make_img(marker: str) -> bytes:
+    img = Image.new("RGB", (800, 1000), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    d.rectangle((200, 250, 500, 450), fill=(30, 30, 30))
+    d.text((220, 270), marker, fill=(255, 255, 255))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_resume_tracker_skips_existing_and_tracks_partial_vs_complete(tmp_path: Path) -> None:
+    ws = BookWorkspace(tmp_path / "asin-b0873zp491")
+    ws.ensure_dirs()
+    assert ws.status_summary()["capture_state"] == "empty"
+    assert ws.status_summary()["asin"] == "B0873ZP491"
+
+    t1 = PageIngestTracker(ws, same_limit=3, resume=False)
+    r1 = t1.ingest(_make_img("PAGE_1"))
+    r2 = t1.ingest(_make_img("PAGE_2"))
+    assert r1["status"] == "saved" and r2["status"] == "saved"
+    assert ws.status_summary()["capture_state"] == "partial"
+
+    # Resume session sees PAGE_1 and PAGE_2 again -> skips without stopping early
+    t2 = PageIngestTracker(ws, same_limit=3, resume=True)
+    s1 = t2.ingest(_make_img("PAGE_1"))
+    s2 = t2.ingest(_make_img("PAGE_2"))
+    assert s1["status"] == "skipped_existing" and s1["done"] is False
+    assert s2["status"] == "skipped_existing" and s2["done"] is False
+
+    # Then encounters new PAGE_3 -> saves as page_0003.png
+    s3 = t2.ingest(_make_img("PAGE_3"))
+    assert s3["status"] == "saved"
+    assert s3["page_name"] == "page_0003.png"
+    assert s3["total_pages"] == 3
+
+    meta = ws.load_metadata()
+    meta.capture_complete = True
+    ws.save_metadata(meta)
+    assert ws.status_summary()["capture_state"] == "complete"
+
+
+def test_translated_autopilot_auto_builds_original_and_supports_live_preview(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import kindle_export.config as cfg
+    import kindle_export.server as srv
+
+    books_tmp = tmp_path / "books"
+    books_tmp.mkdir()
+    monkeypatch.setattr(cfg, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr(srv, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr("kindle_export.storage.BOOKS_DIR", books_tmp)
+
+    def _fake_capture(workspace: BookWorkspace, asin: str, **kwargs):
+        workspace.ensure_dirs()
+        (workspace.pages_dir / "page_0001.png").write_bytes(_make_img("P1"))
+        (workspace.pages_dir / "page_0002.png").write_bytes(_make_img("P2"))
+        meta = workspace.load_metadata()
+        meta.title = "カエルの楽園"
+        meta.author = "百田尚樹"
+        meta.capture_complete = True
+        workspace.save_metadata(meta)
+        return {"stopped": False, "reached_end": True, "saved_pages": 2, "total_pages": 2}
+
+    def _fake_ocr(workspace: BookWorkspace, settings, **kwargs):
+        from kindle_export.ocr_pipeline import merge_pages_into_document
+
+        for idx, text in enumerate(["第一章の本文。", "二ページ目の本文。"], start=1):
+            p = workspace.pages_dir / f"page_{idx:04d}.png"
+            atomic_write_json(
+                workspace.ocr_cache_path(p),
+                CachedPageOCR(
+                    page_name=p.name,
+                    detected_language="ja",
+                    blocks=[
+                        *(
+                            [OCRBlock(type="heading", level=1, text="第一章")]
+                            if idx == 1
+                            else []
+                        ),
+                        OCRBlock(type="paragraph", text=text),
+                    ],
+                ).model_dump(),
+            )
+        return merge_pages_into_document(workspace)
+
+    def _fake_translate(workspace: BookWorkspace, settings, target_lang: str = "vi", **kwargs):
+        tr = TranslatedDocument(
+            book_id=workspace.book_id,
+            source_language="ja",
+            target_language=target_lang,
+            blocks=[
+                DocumentBlock(id="b00001", type="heading", level=1, text="Chương 1"),
+                DocumentBlock(id="b00002", type="paragraph", text="Nội dung trang 1 và 2."),
+            ],
+        )
+        atomic_write_json(workspace.translated_doc_path(target_lang), tr.model_dump())
+        return tr
+
+    monkeypatch.setattr(srv, "run_web_autopilot_capture", _fake_capture)
+    monkeypatch.setattr(srv, "run_ocr_pipeline", _fake_ocr)
+    monkeypatch.setattr(srv, "run_translation_pipeline", _fake_translate)
+
+    client = TestClient(app)
+
+    # Test capture_only=True first (works without AI)
+    r_cap = client.post(
+        "/api/autopilot/run",
+        json={
+            "kindle_input": "B0873ZP491",
+            "capture_only": True,
+        },
+    )
+    assert r_cap.status_code == 200
+    jid_cap = r_cap.json()["job"]["job_id"]
+    for _ in range(50):
+        st = client.get(f"/api/jobs/{jid_cap}").json()["status"]
+        if st in ("completed", "failed", "stopped"):
+            break
+        time.sleep(0.03)
+    assert client.get(f"/api/jobs/{jid_cap}").json()["status"] == "completed"
+
+    # Now simulate partial OCR cache BEFORE merged.json exists -> test Live Preview!
+    ws = BookWorkspace(books_tmp / "asin-b0873zp491")
+    atomic_write_json(
+        ws.ocr_cache_path(ws.pages_dir / "page_0001.png"),
+        CachedPageOCR(
+            page_name="page_0001.png",
+            detected_language="ja",
+            blocks=[OCRBlock(type="paragraph", text="Đọc thử khi đang chạy dở trang 1。")],
+        ).model_dump(),
+    )
+    prev_live = client.get("/api/books/asin-b0873zp491/preview?mode=original")
+    assert prev_live.status_code == 200
+    prev_json = prev_live.json()
+    assert prev_json["is_partial_preview"] is True
+    assert prev_json["processed_pages"] == 1
+    assert "Đọc thử khi đang chạy dở trang 1" in prev_json["chapters"][0]["blocks"][0]["text"]
+
+    # Now run translated mode -> must auto-produce BOTH original and vi EPUBs!
+    r_tr = client.post(
+        "/api/autopilot/run",
+        json={
+            "kindle_input": "B0873ZP491",
+            "mode": "translated",
+            "target_lang": "vi",
+        },
+    )
+    assert r_tr.status_code == 200
+    jid_tr = r_tr.json()["job"]["job_id"]
+    for _ in range(50):
+        st = client.get(f"/api/jobs/{jid_tr}").json()["status"]
+        if st in ("completed", "failed", "stopped"):
+            break
+        time.sleep(0.03)
+    assert client.get(f"/api/jobs/{jid_tr}").json()["status"] == "completed"
+
+    book_detail = client.get("/api/books/asin-b0873zp491").json()
+    assert book_detail["editions"]["original"]["ready"] is True
+    assert book_detail["editions"]["vi"]["ready"] is True
+    assert book_detail["editions"]["en"]["ready"] is False
+    assert book_detail["editions"]["ja"]["ready"] is False
+    assert book_detail["source_lang"] == "ja"
+
+    prev_vi = client.get("/api/books/asin-b0873zp491/preview?mode=vi").json()
+    assert prev_vi["active_mode"] == "vi"
+    assert prev_vi["chapters"][0]["title"] == "Chương 1"
+
+
+def test_md5_ocr_cache_reuse_on_recapture(tmp_path: Path, monkeypatch) -> None:
+    from kindle_export.config import AppSettings
+    from kindle_export.ocr_pipeline import run_ocr_pipeline
+
+    ws = BookWorkspace(tmp_path / "asin-recap0001")
+    ws.ensure_dirs()
+    img_a = _make_img("CHAPTER_1_COVER")
+    img_b = _make_img("CHAPTER_1_BODY")
+    (ws.pages_dir / "page_0001.png").write_bytes(img_b)
+
+    atomic_write_json(
+        ws.ocr_cache_path(ws.pages_dir / "page_0001.png"),
+        CachedPageOCR(
+            page_name="page_0001.png",
+            detected_language="ja",
+            blocks=[OCRBlock(type="paragraph", text="本文キャッシュ済み。")],
+        ).model_dump(),
+    )
+
+    # Simulate reset_for_full_recapture where img_b shifts from page_0001 -> page_0002
+    ws.reset_for_full_recapture()
+    assert list(ws.pages_dir.glob("*.png")) == []
+    assert list((ws.cache_dir / "ocr_md5").glob("*.json"))
+
+    (ws.pages_dir / "page_0001.png").write_bytes(img_a)
+    (ws.pages_dir / "page_0002.png").write_bytes(img_b)
+    atomic_write_json(
+        ws.ocr_cache_path(ws.pages_dir / "page_0001.png"),
+        CachedPageOCR(
+            page_name="page_0001.png",
+            is_cover=True,
+            detected_language="ja",
+            blocks=[],
+        ).model_dump(),
+    )
+
+    def _fail_if_called(*args, **kwargs):
+        raise AssertionError("AI adapter should NOT be called when page_0002 matches ocr_md5!")
+
+    monkeypatch.setattr("kindle_export.ocr_pipeline.build_ai_adapter", _fail_if_called)
+
+    merged = run_ocr_pipeline(ws, AppSettings(), force=False)
+    assert merged.total_pages == 2
+    assert any("本文キャッシュ済み。" in b.text for b in merged.blocks)
+
+
+def test_same_language_translation_guard(tmp_path: Path, monkeypatch) -> None:
+    import kindle_export.config as cfg
+    import kindle_export.server as srv
+
+    books_tmp = tmp_path / "books"
+    books_tmp.mkdir()
+    monkeypatch.setattr(cfg, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr(srv, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr("kindle_export.storage.BOOKS_DIR", books_tmp)
+
+    def _fake_capture(workspace: BookWorkspace, asin: str, **kwargs):
+        workspace.ensure_dirs()
+        (workspace.pages_dir / "page_0001.png").write_bytes(_make_img("JA_BOOK"))
+        meta = workspace.load_metadata()
+        meta.title = "テスト書籍"
+        meta.author = "著者"
+        meta.capture_complete = True
+        workspace.save_metadata(meta)
+        return {"stopped": False, "reached_end": True, "saved_pages": 1, "total_pages": 1}
+
+    def _fake_ocr(workspace: BookWorkspace, settings, **kwargs):
+        from kindle_export.ocr_pipeline import merge_pages_into_document
+
+        p = workspace.pages_dir / "page_0001.png"
+        atomic_write_json(
+            workspace.ocr_cache_path(p),
+            CachedPageOCR(
+                page_name=p.name,
+                detected_language="ja",
+                blocks=[OCRBlock(type="paragraph", text="日本語のテスト本文。")],
+            ).model_dump(),
+        )
+        return merge_pages_into_document(workspace)
+
+    translate_calls = []
+
+    def _fail_translate(*args, **kwargs):
+        translate_calls.append(True)
+        raise AssertionError("Translation must be skipped when target_lang == source_lang")
+
+    monkeypatch.setattr(srv, "run_web_autopilot_capture", _fake_capture)
+    monkeypatch.setattr(srv, "run_ocr_pipeline", _fake_ocr)
+    monkeypatch.setattr(srv, "run_translation_pipeline", _fail_translate)
+
+    client = TestClient(app)
+    r = client.post(
+        "/api/autopilot/run",
+        json={
+            "kindle_input": "B0873ZP499",
+            "mode": "translated",
+            "target_lang": "ja",
+        },
+    )
+    assert r.status_code == 200
+    jid = r.json()["job"]["job_id"]
+    final_job = None
+    for _ in range(50):
+        final_job = client.get(f"/api/jobs/{jid}").json()
+        if final_job["status"] in ("completed", "failed", "stopped"):
+            break
+        time.sleep(0.03)
+
+    assert final_job is not None
+    assert final_job["status"] == "completed", final_job
+    assert "không cần dịch lại" in final_job["message"]
+    assert "_original" in final_job["output_epub"]
+    assert translate_calls == []
+    book_detail = client.get("/api/books/asin-b0873zp499").json()
+    assert book_detail["editions"]["original"]["ready"] is True
+    assert book_detail["editions"]["ja"]["ready"] is False
+
+
+def test_clear_pages_and_cache_preserves_ocr_md5_and_pub_meta(tmp_path: Path) -> None:
+    ws = BookWorkspace(tmp_path / "asin-preserve")
+    ws.ensure_dirs()
+    p1 = ws.pages_dir / "page_0001.png"
+    p1.write_bytes(_make_img("PRESERVE_ME"))
+    atomic_write_json(
+        ws.ocr_cache_path(p1),
+        CachedPageOCR(
+            page_name="page_0001.png",
+            detected_language="ja",
+            blocks=[OCRBlock(type="paragraph", text="保持テキスト。")],
+        ).model_dump(),
+    )
+    atomic_write_json(ws.cache_dir / "publisher_meta.json", {"title": "テスト", "lang": "ja"})
+
+    ws.clear_pages_and_cache()
+    assert ws.list_pages() == []
+    assert (ws.cache_dir / "publisher_meta.json").is_file()
+    assert len(list((ws.cache_dir / "ocr_md5").glob("*.json"))) == 1
+
+
+def test_backup_and_restore_pages_if_recapture_gets_fewer_pages(tmp_path: Path) -> None:
+    ws = BookWorkspace(tmp_path / "asin-backup")
+    ws.ensure_dirs()
+    for i in range(1, 6):
+        (ws.pages_dir / f"page_{i:04d}.png").write_bytes(_make_img(f"OLD_{i}"))
+
+    ws.backup_existing_pages()
+    ws.clear_pages_and_cache()
+    # Simulated failed recapture only got 2 pages
+    for i in range(1, 3):
+        (ws.pages_dir / f"page_{i:04d}.png").write_bytes(_make_img(f"NEW_{i}"))
+
+    restored = ws.restore_pages_backup_if_better()
+    assert restored is True
+    assert len(ws.list_pages()) == 5
+    assert not (ws.cache_dir / "_pages_backup").exists()
+
+    # Now simulate full recapture getting 8 pages -> backup discarded, 8 pages kept
+    ws.backup_existing_pages()
+    ws.clear_pages_and_cache()
+    for i in range(1, 9):
+        (ws.pages_dir / f"page_{i:04d}.png").write_bytes(_make_img(f"FULL_{i}"))
+
+    restored2 = ws.restore_pages_backup_if_better()
+    assert restored2 is False
+    assert len(ws.list_pages()) == 8
+    assert not (ws.cache_dir / "_pages_backup").exists()
+
+
+def test_safe_pacing_and_micro_breaks() -> None:
+    import random
+    from kindle_export.autopilot_web import compute_page_turn_pause_ms
+
+    rng = random.Random(42)
+    for _ in range(40):
+        ms, is_break, nxt = compute_page_turn_pause_ms("safe", 5, 30, rng=rng)
+        assert not is_break
+        assert 1900 <= ms <= 4800
+        assert nxt == 30
+
+    ms_b, is_b, nxt_b = compute_page_turn_pause_ms("safe", 30, 30, rng=rng)
+    assert is_b is True
+    assert 8000 <= ms_b <= 15000
+    assert 25 <= nxt_b <= 40
+
+    for _ in range(20):
+        ms_f, is_bf, _ = compute_page_turn_pause_ms("fast", 50, 30, rng=rng)
+        assert is_bf is False
+        assert 700 <= ms_f <= 1200
+
+
+def test_daily_capture_activity_deduplicates_same_asin(tmp_path: Path, monkeypatch) -> None:
+    import kindle_export.autopilot_web as aw
+
+    act_path = tmp_path / "capture_activity.json"
+    monkeypatch.setattr(aw, "CAPTURE_ACTIVITY_PATH", act_path)
+
+    st0 = aw.get_today_capture_stats()
+    assert st0["count"] == 0
+
+    st1 = aw.record_book_capture_today("b0873zp491")
+    st2 = aw.record_book_capture_today("B0873ZP491")
+    assert st1["count"] == 1
+    assert st2["count"] == 1
+    assert st2["asins"] == ["B0873ZP491"]
+
+    aw.record_book_capture_today("B005ERYEGU")
+    client = TestClient(app)
+    res = client.get("/api/amazon/status")
+    assert res.status_code == 200
+    assert res.json()["today_captured_books"]["count"] == 2
+
+
+def test_background_ocr_streamer_processes_during_capture(tmp_path: Path, monkeypatch) -> None:
+    from kindle_export.config import AppSettings
+    from kindle_export.models import PageOCRPayload
+    from kindle_export.ocr_pipeline import BackgroundPageOCRStreamer, run_ocr_pipeline
+
+    ws = BookWorkspace(tmp_path / "asin-stream")
+    ws.ensure_dirs()
+    p1 = ws.pages_dir / "page_0001.png"
+    p2 = ws.pages_dir / "page_0002.png"
+    p1.write_bytes(_make_img("STREAM_1"))
+    p2.write_bytes(_make_img("STREAM_2"))
+
+    ocr_calls: list[str] = []
+
+    class _FakeAdapter:
+        def ocr_page(self, image_path: Path, prompt: str, model: str = ""):
+            ocr_calls.append(image_path.name)
+            return (
+                PageOCRPayload(
+                    is_cover=False,
+                    detected_language="ja",
+                    blocks=[OCRBlock(type="paragraph", text=f"Text from {image_path.name}。")],
+                ),
+                100,
+                25,
+            )
+
+    monkeypatch.setattr(
+        "kindle_export.ocr_pipeline.build_ai_adapter",
+        lambda settings, provider_override=None: (_FakeAdapter(), "gemini_sub"),
+    )
+
+    streamer = BackgroundPageOCRStreamer(ws, AppSettings())
+    streamer.enqueue(p1)
+    streamer.enqueue(p2)
+    # Give worker thread a brief window (simulating capture pauses between page turns)
+    for _ in range(100):
+        if streamer.done_count >= 2:
+            break
+        time.sleep(0.01)
+    stats = streamer.drain_and_join_current(timeout=5.0)
+    assert stats["done"] == 2
+    assert stats["input_tokens"] == 200
+    assert stats["output_tokens"] == 50
+    assert len(ocr_calls) == 2
+
+    # Post-capture run_ocr_pipeline must see both pages cached and make ZERO extra AI calls
+    merged = run_ocr_pipeline(ws, AppSettings())
+    assert merged.total_pages == 2
+    assert len(ocr_calls) == 2
