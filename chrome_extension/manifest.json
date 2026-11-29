@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Moneta Kindle Bridge",
+  "version": "1.0.0",
+  "description": "Chụp trang Kindle Cloud Reader và gửi về giao diện Moneta trên máy tính.",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "activeTab",
+    "storage",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://read.amazon.com/*",
+    "https://read.amazon.co.jp/*",
+    "https://read.amazon.co.uk/*",
+    "https://read.amazon.de/*",
+    "https://read.amazon.fr/*",
+    "https://read.amazon.it/*",
+    "https://read.amazon.es/*",
+    "https://read.amazon.ca/*",
+    "https://read.amazon.com.au/*",
+    "https://read.amazon.in/*",
+    "http://127.0.0.1:8765/*",
+    "http://localhost:8765/*",
+    "http://127.0.0.1:8766/*",
+    "http://localhost:8766/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Moneta Kindle Bridge",
+    "default_popup": "popup.html"
+  }
+}

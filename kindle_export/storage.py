@@ -1,0 +1,509 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import threading
+import unicodedata
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageStat
+
+from .config import BOOKS_DIR
+from .models import BookMetadata, utc_now_iso
+
+_BATCH_TOTAL_CACHE: dict[tuple[str, float], int] = {}
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+_LANG_NAME_TO_CODE = {
+    "japanese": "ja",
+    "vietnamese": "vi",
+    "english": "en",
+    "chinese": "zh",
+    "korean": "ko",
+    "french": "fr",
+    "german": "de",
+}
+
+
+def _normalize_lang_code(raw: str) -> str:
+    c = (raw or "").strip().lower().replace("_", "-")
+    if not c:
+        return ""
+    if c in _LANG_NAME_TO_CODE:
+        return _LANG_NAME_TO_CODE[c]
+    primary = c.split("-")[0]
+    if re.fullmatch(r"[a-z]{2,3}", primary):
+        return primary
+    return ""
+
+
+def slugify(text: str, fallback: str = "book") -> str:
+    normalized = unicodedata.normalize("NFKC", text or "").strip().lower()
+    # Keep word chars (including Unicode letters/Kanji/Vietnamese) or ASCII slug?
+    # For filesystem IDs, use safe ASCII + short hash if non-ASCII
+    ascii_part = (
+        unicodedata.normalize("NFKD", normalized)
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_part).strip("-")
+    if not slug:
+        digest = hashlib.sha1((text or fallback).encode("utf-8")).hexdigest()[:8]
+        return f"{fallback}-{digest}"
+    return slug[:48]
+
+
+def natural_sort_key(path_or_name: Path | str) -> list[int | str]:
+    name = path_or_name.name if isinstance(path_or_name, Path) else str(path_or_name)
+    return [
+        int(tok) if tok.isdigit() else tok.lower()
+        for tok in re.split(r"(\d+)", name)
+    ]
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tid = threading.get_ident()
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{tid}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def atomic_write_json(path: Path, payload: Any) -> None:
+    raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    atomic_write_bytes(path, raw)
+
+
+def crop_content_region(
+    img: Image.Image,
+    top_ratio: float = 0.12,
+    bottom_ratio: float = 0.12,
+    side_ratio: float = 0.08,
+) -> Image.Image:
+    """Crop central reading region to exclude macOS/browser bars, Kindle headers,
+    bottom reading progress, and side hover chevrons."""
+    w, h = img.size
+    left = int(w * side_ratio)
+    right = max(left + 1, int(w * (1.0 - side_ratio)))
+    top = int(h * top_ratio)
+    bottom = max(top + 1, int(h * (1.0 - bottom_ratio)))
+    return img.crop((left, top, right, bottom))
+
+
+def analyze_page_image(image_bytes_or_path: bytes | Path) -> dict[str, Any]:
+    """Compute MD5 on central content region and detect DRM black/blank screens."""
+    if isinstance(image_bytes_or_path, (bytes, bytearray)):
+        ctx = Image.open(BytesIO(image_bytes_or_path))
+    else:
+        ctx = Image.open(image_bytes_or_path)
+
+    with ctx as img:
+        rgb = img.convert("RGB")
+        w, h = rgb.size
+        cropped = crop_content_region(rgb)
+        gray = cropped.convert("L")
+        stat = ImageStat.Stat(gray)
+        min_v, max_v = stat.extrema[0]
+        mean_v = float(stat.mean[0])
+        stddev_v = float(stat.stddev[0])
+
+        # Solid black or uniform blank frame check
+        is_blank_or_black = (max_v - min_v < 6) or (stddev_v < 1.5 and (mean_v < 12 or mean_v > 252))
+        is_black_drm = (max_v < 15) or (mean_v < 10 and stddev_v < 3.0)
+
+        md5_hash = hashlib.md5(cropped.tobytes()).hexdigest()
+        return {
+            "width": w,
+            "height": h,
+            "md5": md5_hash,
+            "mean_luma": round(mean_v, 2),
+            "stddev_luma": round(stddev_v, 2),
+            "is_black_drm": is_black_drm,
+            "is_uniform_blank": is_blank_or_black,
+        }
+
+
+class BookWorkspace:
+    def __init__(self, book_dir: Path):
+        self.root = book_dir.resolve()
+        self.book_id = self.root.name
+        self.meta_path = self.root / "book.json"
+        self.pages_dir = self.root / "pages"
+        self.cache_dir = self.root / "cache"
+        self.ocr_cache_dir = self.cache_dir / "ocr"
+        self.merged_path = self.cache_dir / "merged.json"
+        self.assets_dir = self.root / "assets"
+        self.exports_dir = self.root / "exports"
+
+    def ensure_dirs(self) -> None:
+        for d in (
+            self.root,
+            self.pages_dir,
+            self.ocr_cache_dir,
+            self.assets_dir,
+            self.exports_dir,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+    def load_metadata(self) -> BookMetadata:
+        if self.meta_path.exists():
+            try:
+                raw = json.loads(self.meta_path.read_text(encoding="utf-8"))
+                return BookMetadata.model_validate(raw)
+            except Exception:
+                pass
+        meta = BookMetadata(book_id=self.book_id, title=self.book_id)
+        self.save_metadata(meta)
+        return meta
+
+    def save_metadata(self, meta: BookMetadata) -> BookMetadata:
+        self.ensure_dirs()
+        meta.updated_at = utc_now_iso()
+        atomic_write_json(self.meta_path, meta.model_dump())
+        return meta
+
+    def list_pages(self) -> list[Path]:
+        if not self.pages_dir.exists():
+            return []
+        files = [
+            p
+            for p in self.pages_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.startswith(".")
+        ]
+        return sorted(files, key=natural_sort_key)
+
+    def next_page_index(self) -> int:
+        pages = self.list_pages()
+        if not pages:
+            return 1
+        nums = []
+        for p in pages:
+            m = re.search(r"(\d+)", p.stem)
+            if m:
+                nums.append(int(m.group(1)))
+        return (max(nums) + 1) if nums else (len(pages) + 1)
+
+    def ocr_cache_path(self, page_path: Path) -> Path:
+        return self.ocr_cache_dir / f"{page_path.stem}.json"
+
+    def translation_cache_dir(self, target_lang: str) -> Path:
+        safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", target_lang.lower()) or "vi"
+        d = self.cache_dir / f"translate_{safe_lang}"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def translated_doc_path(self, target_lang: str) -> Path:
+        safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", target_lang.lower()) or "vi"
+        return self.cache_dir / f"translated_{safe_lang}.json"
+
+    def clear_pages_and_cache(self) -> None:
+        self.archive_ocr_by_md5()
+        for folder in (self.pages_dir, self.ocr_cache_dir, self.assets_dir):
+            if folder.exists():
+                shutil.rmtree(folder)
+        if self.merged_path.exists():
+            try:
+                self.merged_path.unlink()
+            except OSError:
+                pass
+        if self.cache_dir.exists():
+            for tr_dir in self.cache_dir.glob("translate_*"):
+                if tr_dir.is_dir():
+                    shutil.rmtree(tr_dir, ignore_errors=True)
+            for tr_file in self.cache_dir.glob("translated_*.json"):
+                try:
+                    tr_file.unlink()
+                except OSError:
+                    pass
+        self.ensure_dirs()
+
+    def backup_existing_pages(self) -> Path | None:
+        pages = self.list_pages()
+        if not pages:
+            return None
+        backup_dir = self.cache_dir / "_pages_backup"
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        for p in pages:
+            shutil.copy2(p, backup_dir / p.name)
+        return backup_dir
+
+    def restore_pages_backup_if_better(self) -> bool:
+        backup_dir = self.cache_dir / "_pages_backup"
+        if not backup_dir.is_dir():
+            return False
+        old_files = sorted(
+            [
+                p
+                for p in backup_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS and not p.name.startswith(".")
+            ],
+            key=natural_sort_key,
+        )
+        cur_files = self.list_pages()
+        restored = False
+        if len(old_files) > len(cur_files):
+            if self.pages_dir.exists():
+                shutil.rmtree(self.pages_dir)
+            self.pages_dir.mkdir(parents=True, exist_ok=True)
+            for old_f in old_files:
+                shutil.move(str(old_f), str(self.pages_dir / old_f.name))
+            restored = True
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        return restored
+
+    def cleanup_pages_backup(self) -> None:
+        backup_dir = self.cache_dir / "_pages_backup"
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+    def detect_source_language(self) -> str:
+        if self.merged_path.is_file():
+            try:
+                raw = json.loads(self.merged_path.read_text(encoding="utf-8"))
+                code = _normalize_lang_code(str(raw.get("detected_language") or ""))
+                if code:
+                    return code
+            except Exception:
+                pass
+        pub_path = self.cache_dir / "publisher_meta.json"
+        if pub_path.is_file():
+            try:
+                raw = json.loads(pub_path.read_text(encoding="utf-8"))
+                code = _normalize_lang_code(str(raw.get("lang") or ""))
+                if code:
+                    return code
+            except Exception:
+                pass
+        if self.ocr_cache_dir.is_dir():
+            for f in sorted(self.ocr_cache_dir.glob("*.json"), key=natural_sort_key):
+                try:
+                    raw = json.loads(f.read_text(encoding="utf-8"))
+                    if raw.get("blocks") and raw.get("detected_language"):
+                        code = _normalize_lang_code(str(raw.get("detected_language") or ""))
+                        if code:
+                            return code
+                except Exception:
+                    continue
+        return ""
+
+    def archive_ocr_by_md5(self) -> int:
+        md5_dir = self.cache_dir / "ocr_md5"
+        md5_dir.mkdir(parents=True, exist_ok=True)
+        count = 0
+        for p in self.list_pages():
+            cpath = self.ocr_cache_path(p)
+            if not cpath.is_file():
+                continue
+            try:
+                md5 = analyze_page_image(p)["md5"]
+                atomic_write_bytes(md5_dir / f"{md5}.json", cpath.read_bytes())
+                count += 1
+            except Exception:
+                continue
+        return count
+
+    def reset_for_full_recapture(self) -> None:
+        self.archive_ocr_by_md5()
+        for folder in (self.pages_dir, self.ocr_cache_dir, self.assets_dir):
+            if folder.exists():
+                shutil.rmtree(folder)
+        if self.merged_path.exists():
+            try:
+                self.merged_path.unlink()
+            except OSError:
+                pass
+        self.ensure_dirs()
+
+    def translation_partial_progress(self, lang: str) -> dict[str, int] | None:
+        """If a translation was started but not finished (batch cache newer than the final
+        translated doc), return {"done": n, "total": m}; else None."""
+        tdir = self.cache_dir / f"translate_{lang}"
+        if not tdir.is_dir():
+            return None
+        doc = self.translated_doc_path(lang)
+        doc_mtime = doc.stat().st_mtime if doc.exists() else 0.0
+        done = 0
+        for bf in tdir.glob("batch_*.json"):
+            try:
+                if bf.stat().st_mtime > doc_mtime:
+                    done += 1
+            except OSError:
+                continue
+        if done == 0:
+            return None
+        total = 0
+        if self.merged_path.exists():
+            mt = self.merged_path.stat().st_mtime
+            key = (str(self.merged_path), mt)
+            total = _BATCH_TOTAL_CACHE.get(key, 0)
+            if not total:
+                try:
+                    from .models import MergedDocument
+                    from .translator import _make_batches, _split_into_chapters
+
+                    merged = MergedDocument.model_validate(
+                        json.loads(self.merged_path.read_text(encoding="utf-8"))
+                    )
+                    total = sum(len(_make_batches(c)) for c in _split_into_chapters(merged.blocks))
+                    _BATCH_TOTAL_CACHE[key] = total
+                except Exception:
+                    total = 0
+        if total and done >= total:
+            return None
+        return {"done": done, "total": total}
+
+    def status_summary(self) -> dict[str, Any]:
+        meta = self.load_metadata()
+        pages = self.list_pages()
+        ocr_done = 0
+        for p in pages:
+            if self.ocr_cache_path(p).exists():
+                ocr_done += 1
+        translations: list[str] = []
+        if self.cache_dir.exists():
+            for f in sorted(self.cache_dir.glob("translated_*.json")):
+                lang = f.stem.replace("translated_", "", 1)
+                translations.append(lang)
+        exports = []
+        editions: dict[str, dict[str, Any]] = {
+            "original": {"ready": False, "filename": "", "size_kb": 0},
+            "vi": {"ready": False, "filename": "", "size_kb": 0},
+            "en": {"ready": False, "filename": "", "size_kb": 0},
+            "ja": {"ready": False, "filename": "", "size_kb": 0},
+        }
+        if self.exports_dir.exists():
+            for ep in sorted(
+                self.exports_dir.glob("*.epub"),
+                key=lambda x: x.stat().st_mtime,
+                reverse=True,
+            ):
+                size_kb = round(ep.stat().st_size / 1024, 1)
+                exports.append(
+                    {
+                        "filename": ep.name,
+                        "size_kb": size_kb,
+                        "updated_at": ep.stat().st_mtime,
+                    }
+                )
+                stem = ep.stem
+                if re.search(r"_original(?:-[a-z]{2,3})?$", stem):
+                    if not editions["original"]["ready"]:
+                        editions["original"] = {
+                            "ready": True,
+                            "filename": ep.name,
+                            "size_kb": size_kb,
+                        }
+                else:
+                    m_lang = re.search(r"_([a-z]{2,3})$", stem)
+                    if m_lang:
+                        lang_k = m_lang.group(1)
+                        if lang_k not in editions or not editions[lang_k]["ready"]:
+                            editions[lang_k] = {
+                                "ready": True,
+                                "filename": ep.name,
+                                "size_kb": size_kb,
+                            }
+
+        for lang_k in ("vi", "en", "ja"):
+            part = self.translation_partial_progress(lang_k)
+            if part:
+                editions.setdefault(lang_k, {"ready": False, "filename": "", "size_kb": 0})
+                editions[lang_k]["partial"] = part
+
+        asin = meta.asin
+        if not asin and self.book_id.startswith("asin-") and len(self.book_id) == 15:
+            asin = self.book_id[5:].upper()
+
+        page_count = len(pages)
+        if page_count == 0:
+            capture_state = "empty"
+        elif meta.capture_complete:
+            capture_state = "complete"
+        else:
+            capture_state = "partial"
+
+        return {
+            **meta.model_dump(),
+            "asin": asin,
+            "book_dir": str(self.root),
+            "page_count": page_count,
+            "capture_state": capture_state,
+            "source_lang": self.detect_source_language(),
+            "ocr_done_count": ocr_done,
+            "is_merged": self.merged_path.exists(),
+            "available_translations": translations,
+            "editions": editions,
+            "exports": exports,
+        }
+
+
+def get_or_create_book(
+    title: str,
+    author: str = "Unknown",
+    reading_direction: str = "left",
+    source_type: str = "mac",
+    book_id: str | None = None,
+    custom_dir: Path | None = None,
+) -> BookWorkspace:
+    BOOKS_DIR.mkdir(parents=True, exist_ok=True)
+    if custom_dir is not None:
+        ws = BookWorkspace(custom_dir)
+    else:
+        if book_id:
+            target_dir = BOOKS_DIR / book_id
+        else:
+            base_slug = slugify(title, fallback="kindle-book")
+            candidate = base_slug
+            idx = 2
+            while (BOOKS_DIR / candidate).exists():
+                candidate = f"{base_slug}-{idx}"
+                idx += 1
+            target_dir = BOOKS_DIR / candidate
+        ws = BookWorkspace(target_dir)
+
+    ws.ensure_dirs()
+    if ws.meta_path.exists():
+        meta = ws.load_metadata()
+        if title and title != ws.book_id:
+            meta.title = title
+        if author and author != "Unknown":
+            meta.author = author
+        if reading_direction in ("left", "right"):
+            meta.reading_direction = reading_direction  # type: ignore[assignment]
+        ws.save_metadata(meta)
+    else:
+        meta = BookMetadata(
+            book_id=ws.book_id,
+            title=title or ws.book_id,
+            author=author or "Unknown",
+            reading_direction="left" if reading_direction == "left" else "right",
+            source_type=source_type,
+        )
+        ws.save_metadata(meta)
+    return ws
+
+
+def list_all_books() -> list[dict[str, Any]]:
+    BOOKS_DIR.mkdir(parents=True, exist_ok=True)
+    items: list[dict[str, Any]] = []
+    for d in BOOKS_DIR.iterdir():
+        if d.is_dir() and not d.name.startswith("."):
+            ws = BookWorkspace(d)
+            if ws.meta_path.exists() or ws.list_pages():
+                items.append(ws.status_summary())
+    items.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
+    return items

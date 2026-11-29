@@ -1,4 +1,4 @@
-# 📚 Kindle → EPUB Studio (macOS & Kindle Web)
+# 📚 Moneta — Kindle to EPUB (macOS & Kindle Web)
 
 Công cụ xuất sách cá nhân từ **Kindle trên Web (`read.amazon.co.jp` / `read.amazon.com`)** và **Amazon Kindle trên Mac** ra định dạng **`.epub` chuẩn EPUB 3** (tương thích trực tiếp với **Apple Books** và **Amazon Send to Kindle**), hỗ trợ:
 
@@ -8,7 +8,7 @@ Công cụ xuất sách cá nhân từ **Kindle trên Web (`read.amazon.co.jp` /
 - **Hỗ trợ song song 2 nền tảng AI**:
   - **OpenAI API** (mặc định `gpt-6-luna` với `reasoning={"effort": "none"}` tối ưu tốc độ & chi phí).
   - **Google Gemini API** (mặc định `gemini-3-flash-preview`).
-- **Giao diện Web Dashboard trực quan** (`http://127.0.0.1:8765`) + **Chrome Extension chuyên dụng** + **CLI đầy đủ**.
+- **Giao diện Web Dashboard trực quan** (`http://127.0.0.1:8765`) + **Moneta Kindle Bridge** + **CLI đầy đủ**.
 
 > **Lưu ý pháp lý**: Công cụ hoạt động bằng cơ chế chụp trang hiển thị + AI Vision OCR phục vụ nhu cầu đọc, tra từ điển và học tập cá nhân hợp pháp đối với sách bạn đã mua. Tuyệt đối không chia sẻ hay phát tán trái phép nội dung có bản quyền.
 
@@ -16,14 +16,14 @@ Công cụ xuất sách cá nhân từ **Kindle trên Web (`read.amazon.co.jp` /
 
 ## 1. Khởi chạy nhanh bằng Giao diện Web (Khuyên dùng)
 
-Chỉ cần chạy 1 lệnh duy nhất trong Terminal:
+Chạy app bằng một lệnh trong Terminal:
 
 ```bash
 chmod +x start.sh cli.py
 ./start.sh
 ```
 
-Trình duyệt sẽ tự mở bảng điều khiển tại **`http://127.0.0.1:8765`**:
+Moneta mở app macOS nếu đã build; nếu chưa có app, lệnh chạy Web UI tại **`http://127.0.0.1:8765`**:
 1. Bấm **⚙️ Cài đặt API Key & Model** ở góc trái dưới để nhập `OPENAI_API_KEY` hoặc `GEMINI_API_KEY`.
 2. Sử dụng **⚡ Chế độ 1-Click Autopilot** ngay đầu trang (khuyên dùng) hoặc tạo dự án thủ công.
 
@@ -43,6 +43,19 @@ Chỉ cần đăng nhập Amazon **1 lần duy nhất**, về sau chỉ cần d�
 
 *(Hoặc chạy qua CLI: `python cli.py login --domain read.amazon.co.jp` rồi `python cli.py autopilot --url-or-asin "B0873ZP491" --mode translated --target-lang vi --max-pages 5`)*
 
+### Môi trường Dev
+
+Dev dùng cổng `8766` và thư mục `data-dev/`, tách biệt với dữ liệu production trong `data/`:
+
+```bash
+./scripts/build_macos.sh debug
+./start.sh --dev
+# Hoặc chạy Web UI trực tiếp:
+.venv/bin/python cli.py ui --dev
+```
+
+Moneta Kindle Bridge mặc định kết nối cổng `8765`. Để dùng với Dev, đổi Server Local trong popup thành `http://127.0.0.1:8766`.
+
 ---
 
 ## 2. Cách thu thập trang sách
@@ -52,7 +65,7 @@ Chỉ cần đăng nhập Amazon **1 lần duy nhất**, về sau chỉ cần d�
 2. Bật **Developer mode (Chế độ dành cho nhà phát triển)** ở góc trên bên phải.
 3. Bấm **Load unpacked (Tải tiện ích đã giải nén)** → trỏ vào thư mục [`chrome_extension`](./chrome_extension) trong dự án này.
 4. Mở cuốn sách của bạn trên `read.amazon.co.jp` hoặc `read.amazon.com`.
-5. Bấm vào biểu tượng tiện ích **Kindle Web Exporter** trên thanh công cụ Chrome:
+5. Bấm tiện ích **Moneta Kindle Bridge** trên thanh công cụ Chrome:
    - Để thử nhanh 5 trang đầu, đặt **Giới hạn trang = `5`**.
    - Bấm **Bắt đầu chụp tự động** — ảnh từng trang sẽ tự động gửi thẳng về giao diện Web Studio và tự dừng khi hết sách!
 
@@ -85,4 +98,13 @@ python cli.py build --book-dir ./data/books/demo-book --mode original --title "�
 python cli.py translate --book-dir ./data/books/demo-book --target-lang vi --provider openai
 python cli.py build --book-dir ./data/books/demo-book --mode translated --target-lang vi --title "Thiên đường loài ếch" --author "Hyakuta Naoki"
 ```
+
+## Build, kiểm tra và đóng gói
+
+```bash
+./scripts/parity_gate.sh
+./scripts/release.sh 1.0.1
+```
+
+Release tạo gói cục bộ đã ký ad-hoc trong `dist/`; script không đẩy tag hay GitHub Release lên remote.
 # moneta
