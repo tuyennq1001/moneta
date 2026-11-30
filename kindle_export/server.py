@@ -1084,6 +1084,80 @@ def api_process_and_export(book_id: str, req: ProcessExportRequest) -> dict[str,
     return job.to_dict()
 
 
+@app.post("/api/books/{book_id}/resume-ocr")
+def api_resume_autopilot_ocr(book_id: str, req: ProcessExportRequest) -> dict[str, Any]:
+    ws = _resolve_book(book_id)
+    meta = ws.load_metadata()
+    if meta.source_type != "autopilot":
+        raise HTTPException(
+            status_code=409,
+            detail="Chỉ hỗ trợ tiếp tục OCR cho sách Kindle Autopilot.",
+        )
+    if not meta.capture_complete:
+        raise HTTPException(
+            status_code=409,
+            detail="Sách chưa lấy tới cuối. Hãy lấy nốt các trang trước khi tiếp tục OCR.",
+        )
+    if not ws.list_pages():
+        raise HTTPException(status_code=400, detail="Không tìm thấy ảnh trang sách để OCR.")
+
+    def _runner(rec: JobRecord, progress_cb) -> dict[str, Any]:
+        settings = load_settings()
+        run_ocr_pipeline(
+            workspace=ws,
+            settings=settings,
+            provider_override=req.provider,
+            model_override=req.ocr_model or None,
+            force=False,
+            stop_event=rec.stop_event,
+            progress_cb=progress_cb,
+        )
+
+        coverage = validate_capture_files(
+            ws.merged_path, ws.cache_dir / "publisher_meta.json"
+        )
+        if coverage.get("status") == "incomplete":
+            meta = ws.load_metadata()
+            meta.capture_start_verified = False
+            ws.save_metadata(meta)
+            missing = ", ".join(coverage.get("missing_sections", []))
+            raise RuntimeError(
+                "OCR đã xong nhưng mục lục phát hiện thiếu chương: "
+                f"{missing}. Hãy lấy lại từ Trang bìa."
+            )
+        if coverage.get("status") == "verified":
+            meta = ws.load_metadata()
+            meta.capture_start_verified = True
+            meta.started_from_beginning = True
+            ws.save_metadata(meta)
+        elif not ws.load_metadata().capture_start_verified:
+            return {
+                "capture_unverified": True,
+                "message": (
+                    "OCR đã xong nhưng chưa xác minh được sách bắt đầu từ Trang bìa. "
+                    "Hãy kiểm tra mục lục Kindle rồi lấy lại từ Trang bìa."
+                ),
+            }
+
+        progress_cb({"phase": "building", "message": "Đang đóng gói file .EPUB bản gốc..."})
+        original_epub = build_epub_file(workspace=ws, mode="original")
+        return {
+            "output_epub": original_epub.name,
+            "message": f"Đã tiếp tục OCR và xuất thành công {original_epub.name}.",
+        }
+
+    try:
+        job = job_manager.start_job(
+            ws.book_id,
+            "ocr_resume",
+            _runner,
+            request={"provider": req.provider, "ocr_model": req.ocr_model},
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return job.to_dict()
+
+
 @app.post("/api/books/{book_id}/stop")
 def api_stop_job(book_id: str) -> dict[str, Any]:
     stopped = job_manager.stop_book_job(book_id)
@@ -1329,7 +1403,9 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
                 progress_cb=_ocr_cb,
             )
         except Exception:
-            ws.restore_capture_state_backup()
+            # Capture already reached the end. Keep its pages and completed OCR
+            # caches so the user can retry OCR without capturing the book again.
+            ws.cleanup_capture_state_backup()
             raise
 
         coverage = validate_capture_files(

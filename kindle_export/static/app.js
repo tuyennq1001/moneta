@@ -15,7 +15,6 @@ let translateImmediately = false;
 let selectedTargetLang = "vi";
 let selectedSpeedProfile = "safe";
 let translationPanelState = null;
-let translationAdvancedEnabled = false;
 let translationModelCatalog = {};
 
 const SPEED_HINTS = {
@@ -102,7 +101,6 @@ function switchView(view) {
   if (view === "new") {
     currentBookId = null;
     translationPanelState = null;
-    translationAdvancedEnabled = false;
     renderSidebar();
     updateMissingAiBanner();
   }
@@ -453,7 +451,7 @@ function renderSidebar() {
       } else if (b.capture_state === "partial") {
         statusHtml = `<span class="tag-partial">⏸ Lấy dở</span>`;
       } else if (b.exports?.length) {
-        statusHtml = `<span class="tag-ready">✅ ${b.exports.length} EPUB</span>`;
+        statusHtml = `<span>${b.exports.length} tệp EPUB</span>`;
       }
       return `
       <div class="book-item ${b.book_id === currentBookId ? "active" : ""}" data-id="${escapeHtml(b.book_id)}">
@@ -617,11 +615,6 @@ function renderDetailView() {
   }
   syncAmazonCaptureButtons();
 
-  // Keep the inline settings DOM stable while loading models or awaiting a translation job.
-  $("translationAdvancedToggle").checked = translationAdvancedEnabled;
-  $("translationAdvancedToggle").disabled = Boolean(
-    translationPanelState?.busy || translationPanelState?.loadingModels
-  );
   $("detailProviderSelect").disabled = Boolean(
     translationPanelState?.busy || translationPanelState?.loadingModels
   );
@@ -675,11 +668,13 @@ function renderJobBanner(job) {
 }
 
 function renderEditionsMatrix(b, isRunning) {
+  const historyOpenState = new Map(
+    [...$("editionsMatrix").querySelectorAll(".edition-history[data-history-key]")]
+      .map((details) => [details.dataset.historyKey, details.open])
+  );
   const translationPanelBusy = Boolean(
     translationPanelState?.busy || translationPanelState?.loadingModels
   );
-  $("translationAdvancedToggle").checked = translationAdvancedEnabled;
-  $("translationAdvancedToggle").disabled = translationPanelBusy;
   $("detailProviderSelect").disabled = translationPanelBusy;
   const ed = b.editions || {};
   const hasPages = b.page_count > 0;
@@ -695,11 +690,16 @@ function renderEditionsMatrix(b, isRunning) {
   const originalComplete = isAutopilot
     ? b.capture_state === "complete" && originalReady
     : originalReady;
+  const ocrPending = isAutopilot && b.capture_complete &&
+    Number(b.ocr_done_count || 0) < b.page_count;
 
   const rows = [];
 
   // Row 1: Original edition
   const origInfo = ed.original || { ready: false, filename: "", size_kb: 0 };
+  const legacyOriginals = (b.exports || []).filter((entry) =>
+    /_original(?:-[a-z]{2,3})?\.epub$/i.test(entry.filename || "")
+  );
   const origTitle = srcLangName ? `📖 Bản gốc (${srcLangName})` : "📖 Bản gốc";
   let origStateHtml = "";
   let origActionsHtml = "";
@@ -731,6 +731,8 @@ function renderEditionsMatrix(b, isRunning) {
   } else {
     origStateHtml = !hasPages
       ? `<span class="edition-state">Chưa có trang Kindle — hãy lấy trang trước để tạo EPUB</span>`
+      : legacyOriginals.length
+      ? `<span class="edition-state partial">⚠️ Có EPUB Bản gốc cũ chưa đối chiếu với OCR hiện tại</span>`
       : isUnsafeCapture
       ? `<span class="edition-state">Mới có ${b.page_count} trang (chưa đủ sách)</span>`
       : `<span class="edition-state">Chưa tạo</span>`;
@@ -747,7 +749,9 @@ function renderEditionsMatrix(b, isRunning) {
         : b.capture_state === "unverified"
         ? "Cần xác minh lại từ Trang bìa"
         : `Mới có ${b.page_count} trang`;
-      origStateHtml = `<span class="edition-state partial">${captureStatus}</span>`;
+      origStateHtml = legacyOriginals.length
+        ? `<span class="edition-state partial">⚠️ Có EPUB Bản gốc cũ; ${captureStatus.toLowerCase()}</span>`
+        : `<span class="edition-state partial">${captureStatus}</span>`;
       origActionsHtml = `
         <button type="button" class="btn btn-primary btn-sm ed-build-btn ed-capture-original-btn" data-mode="original" data-lang="vi" data-capture-original="1" data-resume-capture="1" title="${recapture ? "Lấy lại sách từ Trang bìa để xác minh đủ chương." : "Tiếp tục lấy các trang còn lại."}" ${isRunning || isAmazonLoginBusy() ? "disabled" : ""}>${captureLabel}</button>
       `;
@@ -766,6 +770,34 @@ function renderEditionsMatrix(b, isRunning) {
     }
   }
 
+  const legacyOriginalHistoryHtml = !origInfo.ready && legacyOriginals.length
+    ? `<details class="edition-history" data-history-key="original">
+        <summary>EPUB Bản gốc đã xuất trước đây (${legacyOriginals.length})</summary>
+        <div class="edition-history-list">
+          ${legacyOriginals.map((entry) => {
+            const filename = encodeURIComponent(entry.filename);
+            return `
+              <div class="edition-history-item">
+                <span>${escapeHtml(entry.filename)}</span>
+                <a class="btn btn-secondary btn-sm" href="/api/books/${encodeURIComponent(b.book_id)}/exports/${filename}" download>⬇️ Tải EPUB cũ</a>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      </details>`
+    : "";
+
+  if (ocrPending) {
+    const resumeOcrButton = `<button type="button" class="btn btn-primary btn-sm ed-resume-ocr-btn" ${isRunning || !aiReady ? "disabled" : ""} title="Dùng lại ảnh đã chụp và OCR tiếp từ các trang còn thiếu.">▶ Tiếp tục OCR</button>`;
+    origStateHtml = `<span class="edition-state partial">OCR xong ${Number(b.ocr_done_count || 0)}/${b.page_count} trang</span>`;
+    if (origInfo.ready || isUnsafeCapture) {
+      origActionsHtml += resumeOcrButton;
+    } else {
+      origActionsHtml = resumeOcrButton;
+    }
+  }
+  origActionsHtml += legacyOriginalHistoryHtml;
+
   rows.push(`
     <div class="edition-row">
       <div class="edition-info">
@@ -783,6 +815,9 @@ function renderEditionsMatrix(b, isRunning) {
     const info = ed[code] || { ready: false, filename: "", size_kb: 0 };
     let stateHtml = "";
     let actionsHtml = "";
+    const advancedOpen = translationPanelState?.bookId === b.book_id &&
+      translationPanelState.targetLang === code;
+    const advancedForce = Boolean(info.ready && !info.partial);
 
     if (info.partial && !isRunning && originalComplete) {
       const pd = info.partial;
@@ -835,10 +870,17 @@ function renderEditionsMatrix(b, isRunning) {
         ${actionsHtml}
       `;
     }
-    const historyHtml = historyEntries.length > 1
+    actionsHtml = `
+      <label class="translation-advanced-toggle" title="Mở cài đặt riêng cho ${meta.label}">
+        <input type="checkbox" data-translation-advanced="${code}" data-force="${advancedForce ? "1" : "0"}" ${advancedOpen ? "checked" : ""} ${translationPanelBusy ? "disabled" : ""} />
+        Dịch nâng cao
+      </label>
+      ${actionsHtml}
+    `;
+    const historyHtml = historyEntries.length > (info.ready ? 1 : 0)
       ? `
-        <details class="edition-history">
-          <summary>Lịch sử bản dịch (${historyEntries.length})</summary>
+        <details class="edition-history" data-history-key="translation-${code}">
+          <summary>${info.ready ? "Lịch sử bản dịch" : "EPUB đã xuất trước đây"} (${historyEntries.length})</summary>
           <div class="edition-history-list">
             ${historyEntries.map((entry, index) => {
               const stamp = typeof entry.updated_at === "number"
@@ -869,12 +911,18 @@ function renderEditionsMatrix(b, isRunning) {
         <div class="edition-actions">${actionsHtml}</div>
       </div>
     `);
-    if (translationPanelState?.bookId === b.book_id && translationPanelState.targetLang === code) {
+    if (advancedOpen) {
       rows.push(renderTranslationPanel(translationPanelState));
     }
   }
 
-  $("editionsMatrix").innerHTML = rows.join("");
+  const editionsMatrix = $("editionsMatrix");
+  editionsMatrix.innerHTML = rows.join("");
+  editionsMatrix.querySelectorAll(".edition-history[data-history-key]").forEach((details) => {
+    if (historyOpenState.has(details.dataset.historyKey)) {
+      details.open = historyOpenState.get(details.dataset.historyKey);
+    }
+  });
 
   document.querySelectorAll(".ed-preview-btn").forEach((btn) => {
     btn.addEventListener("click", () => openReader(btn.dataset.rmode));
@@ -887,10 +935,23 @@ function renderEditionsMatrix(b, isRunning) {
       }
       if (btn.dataset.mode === "original" || btn.dataset.legacyResume === "1") {
         triggerProcessEdition(btn.dataset.mode, btn.dataset.lang, false);
-      } else if (translationAdvancedEnabled) {
-        openTranslationPanel(btn.dataset.lang, btn.dataset.force === "1");
       } else {
         triggerSimpleTranslation(btn.dataset.lang, btn.dataset.force === "1");
+      }
+    });
+  });
+
+  document.querySelectorAll(".ed-resume-ocr-btn").forEach((button) => {
+    button.addEventListener("click", resumeOcrFromSavedPages);
+  });
+
+  document.querySelectorAll("[data-translation-advanced]").forEach((toggle) => {
+    toggle.addEventListener("change", () => {
+      const targetLang = toggle.dataset.translationAdvanced;
+      if (toggle.checked) {
+        openTranslationPanel(targetLang, toggle.dataset.force === "1");
+      } else if (translationPanelState?.targetLang === targetLang) {
+        closeTranslationPanel();
       }
     });
   });
@@ -969,6 +1030,22 @@ async function triggerCaptureAndBuildOriginal(book, resumeCapture = false) {
     currentBookId = res.book_id;
     switchView("detail");
     await loadBooks(true);
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+async function resumeOcrFromSavedPages() {
+  if (!currentBookId || !currentBookDetail) return;
+  const provider = currentBookDetail.last_autopilot_request?.provider ||
+    $("detailProviderSelect").value;
+  try {
+    await api(`/api/books/${encodeURIComponent(currentBookId)}/resume-ocr`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider, mode: "original" })
+    });
+    await refreshCurrentBook();
   } catch (err) {
     alert(err.message);
   }
@@ -1410,21 +1487,6 @@ $("detailProviderSelect").addEventListener("change", () => {
       currentBookDetail.latest_job?.status === "running"
     );
     if (translationPanelState && !translationPanelState.busy) loadTranslationPanelModels();
-  }
-});
-
-$("translationAdvancedToggle").addEventListener("change", (event) => {
-  if (translationPanelState?.busy || translationPanelState?.loadingModels) {
-    event.currentTarget.checked = true;
-    return;
-  }
-  translationAdvancedEnabled = event.currentTarget.checked;
-  if (!translationAdvancedEnabled) translationPanelState = null;
-  if (currentBookDetail) {
-    renderEditionsMatrix(
-      currentBookDetail,
-      currentBookDetail.latest_job?.status === "running"
-    );
   }
 });
 
@@ -2221,7 +2283,6 @@ function syncTranslationPanelControls() {
     status.hidden = !state.status;
   }
   const locked = Boolean(state.busy || state.loadingModels);
-  $("translationAdvancedToggle").disabled = locked;
   $("detailProviderSelect").disabled = locked;
   const modelSelect = $("translationModel");
   if (modelSelect) modelSelect.disabled = locked;
@@ -2268,8 +2329,6 @@ async function loadTranslationPanelModels(forceRefresh = false) {
 
 async function openTranslationPanel(targetLang = "vi", forceTranslate = false, previewContext = null) {
   if (!currentBookDetail || !currentBookId) return;
-  translationAdvancedEnabled = true;
-  $("translationAdvancedToggle").checked = true;
   const provider = $("detailProviderSelect").value;
   const preview = previewContext?.preview || null;
   translationPanelState = {

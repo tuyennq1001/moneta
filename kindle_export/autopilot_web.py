@@ -737,21 +737,43 @@ def _detect_live_reading_direction(
     publisher_meta: dict[str, Any],
     domain: str,
 ) -> DirectionType:
+    # The reader's localized chevron labels describe the actual book direction.
+    # Recognize Kindle's Japanese/Chinese labels as well as its English labels.
+    try:
+        label_dir = page.evaluate(
+            """() => {
+              const leftChev = document.querySelector('#kr-chevron-left');
+              const rightChev = document.querySelector('#kr-chevron-right');
+              const leftLbl = (leftChev?.getAttribute('aria-label') || leftChev?.getAttribute('title') || '').toLowerCase();
+              const rightLbl = (rightChev?.getAttribute('aria-label') || rightChev?.getAttribute('title') || '').toLowerCase();
+              const isNext = text => /(next|forward|次|進む|下一页|后一页)/i.test(text);
+              const isPrev = text => /(prev|previous|back|前|戻る|上一页)/i.test(text);
+              if (isNext(leftLbl) || isPrev(rightLbl)) return 'left';
+              if (isPrev(leftLbl) || isNext(rightLbl)) return 'right';
+              return '';
+            }"""
+        )
+        if label_dir in ("left", "right"):
+            return label_dir  # type: ignore[return-value]
+    except Exception:
+        pass
+
+    lang = str(publisher_meta.get("lang") or "").strip().lower()
+    if lang:
+        lang_base = lang.split("-", 1)[0]
+        rtl_languages = {"ar", "fa", "he", "ps", "sd", "ug", "ur", "yi"}
+        return "left" if lang_base == "ja" or lang_base in rtl_languages else "right"
+
+    # Some Kindle builds expose a page-level RTL/LTR class that can reflect the
+    # reader shell rather than the current book. Use it only when book metadata
+    # and localized navigation labels are unavailable.
     try:
         dom_dir = page.evaluate(
             """() => {
               const scrubber = document.querySelector('#kr-scrubber-bar');
-              if (scrubber) {
-                const cls = scrubber.className || '';
-                if (/\\brtl\\b/.test(cls)) return 'left';
-                if (/\\bltr\\b/.test(cls)) return 'right';
-              }
-              const leftChev = document.querySelector('#kr-chevron-left');
-              const rightChev = document.querySelector('#kr-chevron-right');
-              const leftLbl = ((leftChev?.getAttribute('aria-label') || leftChev?.getAttribute('title') || '')).toLowerCase();
-              const rightLbl = ((rightChev?.getAttribute('aria-label') || rightChev?.getAttribute('title') || '')).toLowerCase();
-              if (leftLbl.includes('next') || rightLbl.includes('prev')) return 'left';
-              if (rightLbl.includes('next') || leftLbl.includes('prev')) return 'right';
+              const cls = scrubber?.className || '';
+              if (/\\brtl\\b/.test(cls)) return 'left';
+              if (/\\bltr\\b/.test(cls)) return 'right';
               return '';
             }"""
         )
@@ -759,19 +781,48 @@ def _detect_live_reading_direction(
             return dom_dir  # type: ignore[return-value]
     except Exception:
         pass
-
-    lang = str(publisher_meta.get("lang") or "").strip().lower()
-    if lang:
-        return "left" if lang.startswith("ja") else "right"
     return "left" if "amazon.co.jp" in (domain or "").lower() else "right"
+
+
+def _kindle_navigation_diagnostics(page) -> str:
+    """Return short navigation diagnostics without collecting book content."""
+    try:
+        state = page.evaluate(
+            """() => {
+              const describe = el => el ? [
+                el.getAttribute('aria-label') || el.getAttribute('title') || '',
+                el.getAttribute('aria-disabled') || '',
+                el.hasAttribute('disabled') ? 'disabled' : '',
+                el.className?.baseVal || el.className || ''
+              ].filter(Boolean).join('/') : 'missing';
+              const bar = document.querySelector('#kr-scrubber-bar');
+              return {
+                left: describe(document.querySelector('#kr-chevron-left')),
+                right: describe(document.querySelector('#kr-chevron-right')),
+                scrubber: bar ? `${bar.className || ''};value=${bar.getAttribute('aria-valuenow') || ''};max=${bar.getAttribute('aria-valuemax') || ''}` : 'missing'
+              };
+            }"""
+        )
+        if isinstance(state, dict):
+            return " | ".join(
+                f"{key}={str(value)[:100]}" for key, value in state.items()
+            )
+    except Exception:
+        pass
+    return "không đọc được trạng thái nút Kindle"
 
 
 def _click_or_press_turn(page, action: str, fallback_key: str) -> bool:
     """Turn forward ('Next page') or backward ('Previous page') cleanly."""
     sel = (
-        'button[aria-label="Next page"], button[title="Next page"]'
+        'button[aria-label*="next" i], button[title*="next" i], '
+        'button[aria-label*="次"], button[title*="次"], '
+        'ion-button[aria-label*="next" i], ion-button[aria-label*="次"]'
         if action == "next"
-        else 'button[aria-label="Previous page"], button[title="Previous page"]'
+        else 'button[aria-label*="previous" i], button[title*="previous" i], '
+        'button[aria-label*="prev" i], button[title*="prev" i], '
+        'button[aria-label*="前"], button[title*="前"], '
+        'ion-button[aria-label*="previous" i], ion-button[aria-label*="前"]'
     )
     try:
         btn = page.locator(sel).first
@@ -803,6 +854,78 @@ def _click_or_press_turn(page, action: str, fallback_key: str) -> bool:
     except Exception:
         pass
     return False
+
+
+def _previous_page_control(page, effective_dir: DirectionType):
+    previous_chevron = "#kr-chevron-right" if effective_dir == "left" else "#kr-chevron-left"
+    selectors = (
+        'button[aria-label="Previous page"], button[title="Previous page"]',
+        'button[aria-label*="previous" i], button[title*="previous" i]',
+        'button[aria-label*="前"], button[title*="前"]',
+        previous_chevron,
+    )
+    for selector in selectors:
+        try:
+            control = page.locator(selector).first
+            if control.count() == 0:
+                continue
+            try:
+                if not control.is_visible():
+                    if _is_control_disabled(control):
+                        return control
+                    continue
+            except Exception:
+                pass
+            return control
+        except Exception:
+            continue
+    return None
+
+
+def _next_page_control(page, effective_dir: DirectionType):
+    next_chevron = "#kr-chevron-left" if effective_dir == "left" else "#kr-chevron-right"
+    selectors = (
+        'button[aria-label*="next" i], button[title*="next" i]',
+        'button[aria-label*="次"], button[title*="次"]',
+        next_chevron,
+    )
+    for selector in selectors:
+        try:
+            control = page.locator(selector).first
+            if control.count() == 0:
+                continue
+            try:
+                if not control.is_visible():
+                    if _is_control_disabled(control):
+                        return control
+                    continue
+            except Exception:
+                pass
+            return control
+        except Exception:
+            continue
+    return None
+
+
+def _is_control_disabled(control) -> bool:
+    try:
+        aria_disabled = (control.get_attribute("aria-disabled") or "").lower()
+        if aria_disabled == "true" or control.get_attribute("disabled") is not None:
+            return True
+        class_names = (control.get_attribute("class") or "").lower().split()
+        if any("disabled" in name or "unavailable" in name for name in class_names):
+            return True
+    except Exception:
+        pass
+    try:
+        if not control.is_enabled():
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(control.evaluate("element => getComputedStyle(element).pointerEvents === 'none'"))
+    except Exception:
+        return False
 
 
 def _rewind_to_book_beginning(
@@ -887,34 +1010,38 @@ def _rewind_to_book_beginning(
 
     # Re-detect authoritative reading direction after TOC navigation
     effective_dir = _detect_live_reading_direction(page, publisher_meta, domain)
+    lang = str(publisher_meta.get("lang") or "không rõ").strip().lower()
+    if progress_cb:
+        progress_cb(
+            {
+                "phase": "autopilot_capture",
+                "message": f"Đang xác minh đầu sách (hướng đọc {effective_dir}; ngôn ngữ {lang})...",
+            }
+        )
 
     start_verified = bool(toc_clicked and first_is_cover)
-    # Some books begin with a preface entry rather than a cover entry. In that case,
-    # only trust the rewind if Kindle exposes a disabled Previous-page control at the start.
-    if toc_clicked and not start_verified:
+    # The TOC can be missing or use markup that differs between Kindle versions.
+    # Always try the direction-aware Previous control before giving up.
+    if not start_verified:
         prev_key = "ArrowRight" if effective_dir == "left" else "ArrowLeft"
-        previous = page.locator(
-            'button[aria-label="Previous page"], button[title="Previous page"]'
-        ).first
-        for _ in range(100):
+        start_verified = False
+        max_rewind_steps = 300
+        rewind_steps = 0
+        for step in range(max_rewind_steps):
             if stop_event and stop_event.is_set():
                 break
-            try:
-                if previous.count() == 0:
-                    break
-                aria_disabled = (previous.get_attribute("aria-disabled") or "").lower()
-                disabled = previous.get_attribute("disabled") is not None
-                if aria_disabled == "true" or disabled or not previous.is_enabled():
-                    start_verified = True
-                    break
-            except Exception:
+            previous = _previous_page_control(page, effective_dir)
+            if previous is not None and _is_control_disabled(previous):
+                start_verified = True
                 break
+
             before_src = ""
             try:
                 before_src = page.locator(img_selector).first.get_attribute("src", timeout=1000) or ""
             except Exception:
-                before_src = ""
+                pass
             _click_or_press_turn(page, "prev", prev_key)
+
             changed = False
             step_wait = time.monotonic() + 1.5
             while time.monotonic() < step_wait and not (stop_event and stop_event.is_set()):
@@ -926,17 +1053,55 @@ def _rewind_to_book_beginning(
                 except Exception:
                     pass
                 _interruptible_wait(page, 60, stop_event)
+
             if not changed:
-                try:
-                    aria_disabled = (previous.get_attribute("aria-disabled") or "").lower()
-                    disabled = previous.get_attribute("disabled") is not None
-                    start_verified = aria_disabled == "true" or disabled or not previous.is_enabled()
-                except Exception:
-                    start_verified = False
+                previous = _previous_page_control(page, effective_dir)
+                if previous is not None:
+                    start_verified = _is_control_disabled(previous)
+                elif rewind_steps >= 2:
+                    # Kindle often removes the Previous chevron at the first
+                    # page instead of keeping it in the DOM with disabled=true.
+                    # A stable image after several successful reverse turns,
+                    # with a live Next control still present, confirms that boundary.
+                    next_page = _next_page_control(page, effective_dir)
+                    start_verified = (
+                        next_page is not None and not _is_control_disabled(next_page)
+                    )
+                    if start_verified and progress_cb:
+                        progress_cb(
+                            {
+                                "phase": "autopilot_capture",
+                                "message": (
+                                    f"Đã xác minh đầu sách sau {rewind_steps} trang lùi "
+                                    "(Kindle ẩn nút trang trước ở đầu sách)."
+                                ),
+                            }
+                        )
                 break
+            rewind_steps = step + 1
+
+            if progress_cb and (step + 1) % 20 == 0:
+                progress_cb(
+                    {
+                        "phase": "autopilot_capture",
+                        "message": f"Đang tự tua về đầu sách ({step + 1} trang lùi)...",
+                    }
+                )
             _interruptible_wait(page, 250, stop_event)
-        else:
-            start_verified = False
+
+        if not start_verified and not (stop_event and stop_event.is_set()):
+            previous = _previous_page_control(page, effective_dir)
+            start_verified = previous is not None and _is_control_disabled(previous)
+        if not start_verified and not (stop_event and stop_event.is_set()) and progress_cb:
+            progress_cb(
+                {
+                    "phase": "autopilot_capture",
+                    "message": (
+                        f"Chưa xác minh được Trang bìa sau {rewind_steps} trang lùi; "
+                        f"hướng={effective_dir}; {_kindle_navigation_diagnostics(page)}"
+                    ),
+                }
+            )
 
     return effective_dir, start_verified
 
@@ -1216,9 +1381,9 @@ def run_web_autopilot_capture(
                     )
                     if not start_verified:
                         raise RuntimeError(
-                            "Không xác minh được Kindle đã về Trang bìa/đầu sách. "
-                            "Đã dừng trước khi lấy trang để tránh tạo EPUB thiếu chương. "
-                            "Hãy mở Mục lục trong Kindle và kiểm tra mục đầu tiên là Trang bìa."
+                            "Moneta đã thử mở Mục lục và tua lùi nhưng Kindle chưa xác nhận được Trang bìa/đầu sách. "
+                            "Đã dừng trước khi chụp để tránh tạo EPUB thiếu chương. "
+                            "Hãy kiểm tra cửa sổ Kindle còn mở đúng sách rồi thử lại."
                         )
                     if active_stop_event.is_set():
                         return {"stopped": True, "saved_pages": 0, "total_pages": len(workspace.list_pages())}
@@ -1252,8 +1417,8 @@ def run_web_autopilot_capture(
                             )
                             if not start_verified:
                                 raise RuntimeError(
-                                    "Không xác minh được Kindle đã về Trang bìa/đầu sách. "
-                                    "Đã dừng trước khi lấy trang để tránh tạo EPUB thiếu chương."
+                                    "Moneta đã thử mở Mục lục và tua lùi nhưng Kindle chưa xác nhận được Trang bìa/đầu sách. "
+                                    "Đã dừng trước khi chụp để tránh tạo EPUB thiếu chương."
                                 )
                             cur_meta = workspace.load_metadata()
                             cur_meta.started_from_beginning = True

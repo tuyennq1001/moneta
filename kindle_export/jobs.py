@@ -14,7 +14,7 @@ from .models import utc_now_iso
 class JobRecord:
     job_id: str
     book_id: str
-    job_type: str  # "mac_capture" | "process_export"
+    job_type: str  # "mac_capture" | "autopilot" | "process_export" | "ocr_resume"
     status: str = "running"  # "running" | "completed" | "failed" | "stopped"
     phase: str = "starting"
     message: str = "Đang khởi tạo..."

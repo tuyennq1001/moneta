@@ -153,6 +153,35 @@ def test_parse_kindle_target_variants() -> None:
         parse_kindle_target("https://example.com/no-book-here")
 
 
+def test_reading_direction_uses_book_language_before_reader_shell_class() -> None:
+    class FakePage:
+        calls = 0
+
+        def evaluate(self, _script: str):
+            self.calls += 1
+            return "" if self.calls == 1 else "left"
+
+    page = FakePage()
+    assert autopilot_web._detect_live_reading_direction(
+        page,
+        {"lang": "en"},
+        "read.amazon.co.jp",
+    ) == "right"
+    assert page.calls == 1
+
+
+def test_reading_direction_uses_localized_chevrons_before_book_language() -> None:
+    class FakePage:
+        def evaluate(self, _script: str):
+            return "left"
+
+    assert autopilot_web._detect_live_reading_direction(
+        FakePage(),
+        {"lang": "en"},
+        "read.amazon.co.jp",
+    ) == "left"
+
+
 def test_browser_profile_session_manager_tracks_owner_and_stop_request() -> None:
     import threading
 
@@ -297,6 +326,143 @@ def test_rewind_to_cover_does_not_turn_pages_just_because_previous_button_exists
     assert direction == "left"
     assert verified is True
     assert previous_turns == []
+
+
+def test_rewind_falls_back_to_previous_chevron_when_toc_button_is_missing(monkeypatch) -> None:
+    class FakePageState:
+        position = 3
+        image_reads = 0
+        previous_turns = 0
+
+    state = FakePageState()
+
+    class FakeLocator:
+        def __init__(self, name: str):
+            self.name = name
+            self.first = self
+
+        def count(self):
+            return 0 if "Table of Contents" in self.name or self.name.startswith("button[") else 1
+
+        def is_visible(self):
+            return True
+
+        def is_enabled(self):
+            return True
+
+        def get_attribute(self, name: str, **kwargs):
+            if name == "src":
+                state.image_reads += 1
+                if state.image_reads == 1:
+                    return ""
+                return str(state.position)
+            if name == "aria-disabled":
+                return None
+            if name == "disabled":
+                return None
+            if name == "class":
+                return "kr-chevron disabled" if state.position == 1 else "kr-chevron"
+            return None
+
+        def click(self, **kwargs):
+            if self.name == "#kr-chevron-right":
+                state.previous_turns += 1
+                state.position -= 1
+
+    class FakePage:
+        mouse = SimpleNamespace(move=lambda *args: None)
+        keyboard = SimpleNamespace(press=lambda *_args: None)
+
+        def locator(self, selector: str):
+            return FakeLocator(selector)
+
+        def wait_for_timeout(self, _ms: int):
+            pass
+
+    monkeypatch.setattr(autopilot_web, "_close_any_open_menus", lambda _page: None)
+    monkeypatch.setattr(autopilot_web, "_interruptible_wait", lambda *_args: None)
+    monkeypatch.setattr(autopilot_web, "_detect_live_reading_direction", lambda *_args: "left")
+
+    direction, verified = autopilot_web._rewind_to_book_beginning(
+        FakePage(),
+        "#reader-image",
+        "left",
+        {"toc": []},
+    )
+
+    assert direction == "left"
+    assert verified is True
+    assert state.position == 1
+    assert state.previous_turns == 2
+
+
+def test_rewind_accepts_hidden_previous_control_after_reverse_navigation_reaches_start(
+    monkeypatch,
+) -> None:
+    class FakePageState:
+        position = 3
+
+    state = FakePageState()
+
+    class FakeLocator:
+        def __init__(self, name: str):
+            self.name = name
+            self.first = self
+
+        def count(self):
+            if "Table of Contents" in self.name or "previous" in self.name.lower():
+                return 0
+            if "next" in self.name.lower():
+                return 1
+            return 1 if self.name == "#reader-image" else 0
+
+        def is_visible(self):
+            return True
+
+        def is_enabled(self):
+            return True
+
+        def get_attribute(self, name: str, **_kwargs):
+            if name == "src":
+                return str(state.position)
+            return None
+
+        def click(self, **_kwargs):
+            pass
+
+    class FakePage:
+        mouse = SimpleNamespace(move=lambda *args: None)
+
+        def __init__(self):
+            self.keyboard = SimpleNamespace(press=self._press)
+
+        def _press(self, key: str):
+            if key == "ArrowLeft" and state.position > 0:
+                state.position -= 1
+
+        def evaluate(self, _script: str):
+            return None
+
+        def locator(self, selector: str):
+            return FakeLocator(selector)
+
+        def wait_for_timeout(self, _ms: int):
+            pass
+
+    monkeypatch.setattr(autopilot_web, "_close_any_open_menus", lambda _page: None)
+    monkeypatch.setattr(autopilot_web, "_interruptible_wait", lambda *_args: None)
+    monkeypatch.setattr(autopilot_web, "_detect_live_reading_direction", lambda *_args: "right")
+
+    direction, verified = autopilot_web._rewind_to_book_beginning(
+        FakePage(),
+        "#reader-image",
+        "right",
+        {"toc": []},
+    )
+
+    assert direction == "right"
+    assert verified is True
+    assert state.position == 0
 
 
 def test_autopilot_api_end_to_end_mocked(tmp_path: Path, monkeypatch) -> None:

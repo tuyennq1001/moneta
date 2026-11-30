@@ -238,6 +238,86 @@ def test_md5_ocr_cache_reuse_on_recapture(tmp_path: Path, monkeypatch) -> None:
     assert any("本文キャッシュ済み。" in b.text for b in merged.blocks)
 
 
+def test_autopilot_ocr_failure_keeps_new_capture_and_can_resume(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import kindle_export.config as cfg
+    import kindle_export.server as srv
+
+    books_tmp = tmp_path / "books"
+    books_tmp.mkdir()
+    monkeypatch.setattr(cfg, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr(srv, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr("kindle_export.storage.BOOKS_DIR", books_tmp)
+
+    def _fake_capture(workspace: BookWorkspace, asin: str, **kwargs):
+        workspace.ensure_dirs()
+        (workspace.pages_dir / "old_page.png").write_bytes(_make_img("OLD"))
+        workspace.backup_capture_state()
+        workspace.reset_for_full_recapture()
+        (workspace.pages_dir / "page_0001.png").write_bytes(_make_img("NEW"))
+        meta = workspace.load_metadata()
+        meta.source_type = "autopilot"
+        meta.capture_complete = True
+        meta.capture_start_verified = True
+        workspace.save_metadata(meta)
+        return {"stopped": False, "reached_end": True, "saved_pages": 1, "total_pages": 1}
+
+    ocr_calls = []
+
+    def _fake_ocr(workspace: BookWorkspace, settings, **kwargs):
+        ocr_calls.append([page.name for page in workspace.list_pages()])
+        if len(ocr_calls) == 1:
+            raise RuntimeError("quota exhausted")
+        return None
+
+    def _fake_build(workspace: BookWorkspace, mode: str = "original", **kwargs):
+        output = workspace.exports_dir / "resume-original.epub"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"epub")
+        return output
+
+    monkeypatch.setattr(srv, "run_web_autopilot_capture", _fake_capture)
+    monkeypatch.setattr(srv, "run_ocr_pipeline", _fake_ocr)
+    monkeypatch.setattr(srv, "validate_capture_files", lambda *args: {"status": "verified"})
+    monkeypatch.setattr(srv, "build_epub_file", _fake_build)
+    monkeypatch.setattr(srv, "load_settings", lambda: object())
+
+    client = TestClient(app)
+    capture = client.post(
+        "/api/autopilot/run",
+        json={"kindle_input": "B0873ZP491", "resume": True},
+    )
+    assert capture.status_code == 200
+    capture_job_id = capture.json()["job"]["job_id"]
+    for _ in range(100):
+        capture_job = client.get(f"/api/jobs/{capture_job_id}").json()
+        if capture_job["status"] in ("completed", "failed", "stopped"):
+            break
+        time.sleep(0.01)
+    assert capture_job["status"] == "failed"
+
+    ws = BookWorkspace(books_tmp / "asin-b0873zp491")
+    assert [page.name for page in ws.list_pages()] == ["page_0001.png"]
+    assert not (ws.cache_dir / "_capture_backup").exists()
+
+    resume = client.post(
+        "/api/books/asin-b0873zp491/resume-ocr",
+        json={"provider": "chatgpt_sub", "mode": "original"},
+    )
+    assert resume.status_code == 200
+    resume_job_id = resume.json()["job_id"]
+    for _ in range(100):
+        resume_job = client.get(f"/api/jobs/{resume_job_id}").json()
+        if resume_job["status"] in ("completed", "failed", "stopped"):
+            break
+        time.sleep(0.01)
+    assert resume_job["status"] == "completed", resume_job
+    assert resume_job["result"]["output_epub"] == "resume-original.epub"
+    assert ocr_calls == [["page_0001.png"], ["page_0001.png"]]
+    assert [page.name for page in ws.list_pages()] == ["page_0001.png"]
+
+
 def test_same_language_translation_guard(tmp_path: Path, monkeypatch) -> None:
     import kindle_export.config as cfg
     import kindle_export.server as srv
