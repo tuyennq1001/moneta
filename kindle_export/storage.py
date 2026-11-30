@@ -16,7 +16,7 @@ from PIL import Image, ImageStat
 
 from .config import BOOKS_DIR
 from .capture_validation import validate_capture_files
-from .models import BookMetadata, utc_now_iso
+from .models import BookMetadata, MergedDocument, TranslatedDocument, utc_now_iso
 
 _BATCH_TOTAL_CACHE: dict[tuple[str, float], int] = {}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -98,6 +98,37 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 def atomic_write_json(path: Path, payload: Any) -> None:
     raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     atomic_write_bytes(path, raw)
+
+
+def save_cover_image(workspace: "BookWorkspace", image_bytes: bytes) -> Path:
+    """Validate and normalize a user- or Kindle-provided cover image."""
+    with Image.open(BytesIO(image_bytes)) as image:
+        image.verify()
+    with Image.open(BytesIO(image_bytes)) as image:
+        image = image.convert("RGB")
+        image.thumbnail((1800, 2400), Image.Resampling.LANCZOS)
+        buf = BytesIO()
+        image.save(buf, format="JPEG", quality=90, optimize=True)
+    output_path = workspace.assets_dir / "custom_cover.jpg"
+    atomic_write_bytes(output_path, buf.getvalue())
+    return output_path
+
+
+def document_fingerprint(blocks: list[Any]) -> str:
+    payload = [
+        (
+            block.id,
+            block.type,
+            block.level,
+            block.text,
+            block.table_rows,
+            block.image_rel_path,
+            block.source_pages,
+        )
+        for block in blocks
+    ]
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def crop_content_region(
@@ -239,8 +270,58 @@ class BookWorkspace:
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", translation_id) or "translation"
         return self.cache_dir / "translation_versions" / safe_lang / f"{safe_id}.json"
 
+    def cover_path(self) -> Path | None:
+        custom_cover = self.assets_dir / "custom_cover.jpg"
+        if custom_cover.is_file():
+            return custom_cover
+        if self.merged_path.is_file():
+            try:
+                raw = json.loads(self.merged_path.read_text(encoding="utf-8"))
+                rel_path = str(raw.get("cover_rel_path") or "").strip()
+                cover = self.root / rel_path if rel_path else None
+                if cover and cover.is_file():
+                    return cover
+            except Exception:
+                pass
+        return None
+
+    def export_is_current(
+        self,
+        epub_path: Path,
+        source_fingerprint: str,
+        cover_fingerprint: str,
+        edition_fingerprint: str,
+        mode: str,
+        language: str,
+    ) -> bool:
+        manifest_path = epub_path.with_suffix(".json")
+        if not manifest_path.is_file():
+            return False
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            return all(
+                manifest.get(key) == expected
+                for key, expected in (
+                    ("source_fingerprint", source_fingerprint),
+                    ("cover_fingerprint", cover_fingerprint),
+                    ("edition_fingerprint", edition_fingerprint),
+                    ("mode", mode),
+                    ("language", language),
+                )
+            )
+        except Exception:
+            return False
+
     def clear_pages_and_cache(self) -> None:
         self.archive_ocr_by_md5()
+        cover_backups: dict[str, Path] = {}
+        for filename in ("custom_cover.jpg", "cover.jpg"):
+            cover_path = self.assets_dir / filename
+            if cover_path.is_file():
+                backup_path = self.cache_dir / f"_{filename}"
+                backup_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cover_path, backup_path)
+                cover_backups[filename] = backup_path
         for folder in (self.pages_dir, self.ocr_cache_dir, self.assets_dir):
             if folder.exists():
                 shutil.rmtree(folder)
@@ -259,6 +340,9 @@ class BookWorkspace:
                 except OSError:
                     pass
         self.ensure_dirs()
+        for filename, backup_path in cover_backups.items():
+            atomic_write_bytes(self.assets_dir / filename, backup_path.read_bytes())
+            backup_path.unlink()
 
     def backup_existing_pages(self) -> Path | None:
         pages = self.list_pages()
@@ -389,6 +473,11 @@ class BookWorkspace:
 
     def reset_for_full_recapture(self) -> None:
         self.archive_ocr_by_md5()
+        cover_bytes = {
+            filename: (self.assets_dir / filename).read_bytes()
+            for filename in ("custom_cover.jpg", "cover.jpg")
+            if (self.assets_dir / filename).is_file()
+        }
         for folder in (self.pages_dir, self.ocr_cache_dir, self.assets_dir):
             if folder.exists():
                 shutil.rmtree(folder)
@@ -397,7 +486,17 @@ class BookWorkspace:
                 self.merged_path.unlink()
             except OSError:
                 pass
+        for tr_dir in self.cache_dir.glob("translate_*"):
+            if tr_dir.is_dir():
+                shutil.rmtree(tr_dir, ignore_errors=True)
+        for tr_file in self.cache_dir.glob("translated_*.json"):
+            try:
+                tr_file.unlink()
+            except OSError:
+                pass
         self.ensure_dirs()
+        for filename, raw in cover_bytes.items():
+            atomic_write_bytes(self.assets_dir / filename, raw)
 
     def translation_partial_progress(self, lang: str) -> dict[str, int] | None:
         """If a translation was started but not finished (batch cache newer than the final
@@ -450,6 +549,31 @@ class BookWorkspace:
                 lang = f.stem.replace("translated_", "", 1)
                 translations.append(lang)
         exports = []
+        source_fingerprint = ""
+        source_language = ""
+        source_blocks = []
+        if self.merged_path.is_file():
+            try:
+                source_doc = MergedDocument.model_validate(
+                    json.loads(self.merged_path.read_text(encoding="utf-8"))
+                )
+                source_blocks = source_doc.blocks
+                source_language = _normalize_lang_code(source_doc.detected_language) or "en"
+                source_fingerprint = document_fingerprint(source_doc.blocks)
+            except Exception:
+                pass
+        translated_docs: dict[str, TranslatedDocument] = {}
+        for lang in translations:
+            try:
+                translated_docs[lang] = TranslatedDocument.model_validate(
+                    json.loads(self.translated_doc_path(lang).read_text(encoding="utf-8"))
+                )
+            except Exception:
+                continue
+        cover_path = self.cover_path()
+        cover_fingerprint = (
+            hashlib.sha256(cover_path.read_bytes()).hexdigest() if cover_path else ""
+        )
         editions: dict[str, dict[str, Any]] = {
             "original": {"ready": False, "filename": "", "size_kb": 0},
             "vi": {"ready": False, "filename": "", "size_kb": 0},
@@ -482,7 +606,15 @@ class BookWorkspace:
                 )
                 stem = ep.stem
                 if re.search(r"_original(?:-[a-z]{2,3})?$", stem):
-                    if not editions["original"]["ready"]:
+                    is_current = self.export_is_current(
+                        ep,
+                        source_fingerprint,
+                        cover_fingerprint,
+                        document_fingerprint(source_blocks),
+                        mode="original",
+                        language=source_language,
+                    )
+                    if is_current and not editions["original"]["ready"]:
                         editions["original"] = {
                             "ready": True,
                             "filename": ep.name,
@@ -509,12 +641,27 @@ class BookWorkspace:
                         )
                         editions[lang_k].setdefault("history", []).append(history_entry)
                         if not editions[lang_k]["ready"]:
-                            editions[lang_k] = {
-                                "ready": True,
-                                "filename": ep.name,
-                                "size_kb": size_kb,
-                                "history": [history_entry],
-                            }
+                            translated_doc = translated_docs.get(lang_k)
+                            translation_is_current = bool(
+                                translated_doc
+                                and source_fingerprint
+                                and translated_doc.source_fingerprint == source_fingerprint
+                            )
+                            is_current = translation_is_current and self.export_is_current(
+                                ep,
+                                source_fingerprint,
+                                cover_fingerprint,
+                                document_fingerprint(translated_doc.blocks) if translated_doc else "",
+                                mode="translated",
+                                language=lang_k,
+                            )
+                            if is_current:
+                                editions[lang_k] = {
+                                    "ready": True,
+                                    "filename": ep.name,
+                                    "size_kb": size_kb,
+                                    "history": [history_entry],
+                                }
 
         for lang_k in editions:
             if lang_k in editions and editions[lang_k].get("history"):

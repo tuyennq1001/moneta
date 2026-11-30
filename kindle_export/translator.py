@@ -14,7 +14,7 @@ from typing import Any, Callable
 from .ai_providers import AIError, build_ai_adapter
 from .config import AppSettings
 from .models import DocumentBlock, MergedDocument, TranslatedDocument
-from .storage import BookWorkspace, atomic_write_json
+from .storage import BookWorkspace, atomic_write_json, document_fingerprint
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -479,6 +479,7 @@ def run_translation_pipeline(
             translation_id=translation_id or uuid.uuid4().hex[:12],
             translation_style=translation_style,
             resolved_translation_style=resolved_style,
+            source_fingerprint=merged.content_fingerprint or document_fingerprint(merged.blocks),
             blocks=merged.blocks,
         )
         output_path = (
@@ -620,6 +621,7 @@ def run_translation_pipeline(
         translation_style=translation_style,
         resolved_translation_style=resolved_style,
         cover_rel_path=merged.cover_rel_path,
+        source_fingerprint=merged.content_fingerprint or document_fingerprint(merged.blocks),
         glossary=glossary,
         blocks=final_blocks,
     )

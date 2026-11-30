@@ -21,8 +21,10 @@ from .autopilot_web import (
     CHROME_PROFILE_DIR,
     KINDLE_LIBRARY_CACHE,
     get_today_capture_stats,
+    get_browser_session_status,
     open_amazon_login,
     parse_kindle_target,
+    request_browser_session_stop,
     run_web_autopilot_capture,
     sync_kindle_library,
 )
@@ -62,6 +64,8 @@ from .storage import (
     get_or_create_book,
     list_all_books,
     slugify,
+    document_fingerprint,
+    save_cover_image,
 )
 from .toc_utils import group_blocks_into_chapters, load_book_toc_context
 from .translator import LANGUAGE_NAMES, run_translation_pipeline, run_translation_preview
@@ -303,6 +307,9 @@ def _publish_translation_version(
             translated_doc_override=run_document,
         )
         os.replace(temp_epub, final_epub)
+        temp_manifest = temp_epub.with_suffix(".json")
+        if temp_manifest.is_file():
+            os.replace(temp_manifest, final_epub.with_suffix(".json"))
     finally:
         if temp_epub.exists():
             temp_epub.unlink()
@@ -530,6 +537,22 @@ def api_update_book(book_id: str, req: UpdateBookRequest) -> dict[str, Any]:
     return ws.status_summary()
 
 
+@app.post("/api/books/{book_id}/cover")
+async def api_upload_book_cover(book_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+    ws = _resolve_book(book_id)
+    raw = await file.read(20 * 1024 * 1024 + 1)
+    if len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Ảnh bìa vượt quá 20 MB.")
+    try:
+        cover_path = save_cover_image(ws, raw)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail="File không phải ảnh bìa hợp lệ.") from exc
+    return {
+        "cover_url": f"/api/books/{ws.book_id}/assets/{cover_path.name}",
+        "filename": cover_path.name,
+    }
+
+
 @app.delete("/api/books/{book_id}")
 def api_delete_book(book_id: str) -> dict[str, Any]:
     ws = _resolve_book(book_id)
@@ -690,6 +713,26 @@ def _load_live_translated_blocks(
             doc = TranslatedDocument.model_validate(
                 json.loads(tr_path.read_text(encoding="utf-8"))
             )
+            if not ws.merged_path.is_file():
+                return None
+            if doc.source_fingerprint and ws.merged_path.is_file():
+                source_doc = MergedDocument.model_validate(
+                    json.loads(ws.merged_path.read_text(encoding="utf-8"))
+                )
+                current_fingerprint = document_fingerprint(source_doc.blocks)
+                if (
+                    source_doc.content_fingerprint
+                    and source_doc.content_fingerprint != current_fingerprint
+                ):
+                    return None
+                if doc.source_fingerprint != current_fingerprint:
+                    return None
+            elif ws.merged_path.is_file():
+                source_doc = MergedDocument.model_validate(
+                    json.loads(ws.merged_path.read_text(encoding="utf-8"))
+                )
+                if source_doc.content_fingerprint:
+                    return None
             is_partial = summary["capture_state"] in (
                 "partial",
                 "incomplete",
@@ -854,6 +897,7 @@ def api_preview_book(book_id: str, mode: str = "auto") -> dict[str, Any]:
 
     if summary["capture_state"] in ("partial", "incomplete", "unverified"):
         is_partial_preview = True
+    cover_path = ws.cover_path()
 
     return {
         "book_id": ws.book_id,
@@ -867,6 +911,7 @@ def api_preview_book(book_id: str, mode: str = "auto") -> dict[str, Any]:
         "is_partial_preview": is_partial_preview,
         "processed_pages": processed_pages,
         "editions": summary["editions"],
+        "cover_url": f"/api/books/{ws.book_id}/assets/{cover_path.name}" if cover_path else "",
         "chapters": chapters,
     }
 
@@ -1063,6 +1108,7 @@ def api_amazon_status() -> dict[str, Any]:
         except Exception:
             pass
     auth_job = job_manager.get_latest_for_book(AMAZON_AUTH_JOB_KEY)
+    library_job = job_manager.get_latest_for_book("__amazon_library__")
     return {
         "has_profile": has_profile,
         "library": library_data,
@@ -1070,6 +1116,8 @@ def api_amazon_status() -> dict[str, Any]:
             {**auth_job.to_dict(), "stop_requested": auth_job.stop_event.is_set()}
             if auth_job else None
         ),
+        "library_job": library_job.to_dict() if library_job else None,
+        "browser_session": get_browser_session_status(),
         "today_captured_books": get_today_capture_stats(),
     }
 
@@ -1083,6 +1131,7 @@ def api_amazon_login(req: AmazonDomainRequest) -> dict[str, Any]:
             domain=domain,
             stop_event=rec.stop_event,
             progress_cb=progress_cb,
+            job_id=rec.job_id,
         )
         if res.get("stopped"):
             message = (
@@ -1097,7 +1146,10 @@ def api_amazon_login(req: AmazonDomainRequest) -> dict[str, Any]:
 
     try:
         job = job_manager.start_job(
-            AMAZON_AUTH_JOB_KEY, "amazon_login", _runner, request={"domain": domain}
+            AMAZON_AUTH_JOB_KEY,
+            "amazon_login",
+            _runner,
+            request={"domain": domain},
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail="Đang có một phiên đăng nhập Amazon.") from exc
@@ -1120,14 +1172,41 @@ def _require_amazon_login_idle() -> None:
 @app.post("/api/amazon/library")
 def api_amazon_library(req: AmazonDomainRequest) -> dict[str, Any]:
     _require_amazon_login_idle()
-    try:
+    domain = req.domain.strip() or "read.amazon.co.jp"
+
+    def _runner(rec: JobRecord, progress_cb) -> dict[str, Any]:
         books = sync_kindle_library(
-            domain=req.domain.strip() or "read.amazon.co.jp",
+            domain=domain,
             headless=False,
+            stop_event=rec.stop_event,
+            progress_cb=progress_cb,
+            job_id=rec.job_id,
+        )
+        return {"message": f"Đã tìm thấy {len(books)} sách trên {domain}."}
+
+    try:
+        job = job_manager.start_job(
+            "__amazon_library__",
+            "amazon_library_sync",
+            _runner,
+            request={"domain": domain},
         )
     except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"domain": req.domain, "books": books}
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return job.to_dict()
+
+
+@app.post("/api/kindle-browser/stop")
+def api_stop_kindle_browser() -> dict[str, Any]:
+    result = request_browser_session_stop()
+    owner = result.get("owner") or {}
+    if result.get("stopping") and owner.get("book_id"):
+        job_manager.stop_book_job(str(owner["book_id"]))
+    return {
+        "stop_requested": bool(result.get("stopping")),
+        "owner": owner,
+        "browser_session": get_browser_session_status(),
+    }
 
 
 @app.post("/api/autopilot/run")
@@ -1150,6 +1229,14 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
         source_type="autopilot",
         book_id=book_id,
     )
+    meta = ws.load_metadata()
+    previous_request = dict(meta.last_autopilot_request or {})
+    previous_asin = meta.asin
+    previous_domain = meta.domain
+    meta.asin = asin
+    meta.domain = domain
+    meta.last_autopilot_request = req.model_dump()
+    ws.save_metadata(meta)
 
     def _runner(rec: JobRecord, progress_cb) -> dict[str, Any]:
         settings = load_settings()
@@ -1192,6 +1279,7 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
                 stop_event=rec.stop_event,
                 progress_cb=progress_cb,
                 on_page_saved=streamer.enqueue if streamer is not None else None,
+                job_id=rec.job_id,
             )
         finally:
             if streamer is not None:
@@ -1404,9 +1492,17 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
 
     try:
         job = job_manager.start_job(
-            ws.book_id, "autopilot", _runner, request=req.model_dump()
+            ws.book_id,
+            "autopilot",
+            _runner,
+            request=req.model_dump(),
         )
     except RuntimeError as exc:
+        meta = ws.load_metadata()
+        meta.last_autopilot_request = previous_request
+        meta.asin = previous_asin
+        meta.domain = previous_domain
+        ws.save_metadata(meta)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return {

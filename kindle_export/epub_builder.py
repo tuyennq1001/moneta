@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import html
+import hashlib
 import json
+import os
 import re
 import uuid
+import zipfile
+from xml.etree import ElementTree
 from pathlib import Path
 
 from ebooklib import epub
 
 from .models import DocumentBlock, MergedDocument, OutputMode, TranslatedDocument
-from .storage import BookWorkspace, slugify
+from .storage import BookWorkspace, atomic_write_json, document_fingerprint, slugify
 from .toc_utils import DEFAULT_INTRO_TITLES, group_blocks_into_chapters, load_book_toc_context
 
 XML_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -101,6 +105,83 @@ def escape_xhtml(text: str) -> str:
     return html.escape(cleaned, quote=True)
 
 
+def _validate_epub_package(
+    path: Path, has_cover: bool, expected_title: str, expected_author: str
+) -> None:
+    with zipfile.ZipFile(path) as archive:
+        names = set(archive.namelist())
+        container = ElementTree.fromstring(archive.read("META-INF/container.xml"))
+        rootfile = next(
+            node for node in container.iter() if node.tag.rsplit("}", 1)[-1] == "rootfile"
+        )
+        opf_path = rootfile.attrib["full-path"]
+        opf = ElementTree.fromstring(archive.read(opf_path))
+        opf_dir = Path(opf_path).parent.as_posix()
+        manifest = {
+            node.attrib.get("id", ""): node.attrib
+            for node in opf.iter()
+            if node.tag.rsplit("}", 1)[-1] == "item"
+        }
+        title_values = {
+            node.text or "" for node in opf.iter() if node.tag.rsplit("}", 1)[-1] == "title"
+        }
+        author_values = {
+            node.text or "" for node in opf.iter() if node.tag.rsplit("}", 1)[-1] == "creator"
+        }
+        if expected_title not in title_values:
+            raise RuntimeError("EPUB không lưu đúng tên sách.")
+        if expected_author not in author_values:
+            raise RuntimeError("EPUB không lưu đúng tác giả.")
+        nav_items = [attrs for attrs in manifest.values() if "nav" in attrs.get("properties", "").split()]
+        if len(nav_items) != 1:
+            raise RuntimeError("EPUB không có đúng một tài liệu điều hướng.")
+        nav_href = nav_items[0]["href"].lstrip("/")
+        nav_path = (Path(opf_dir) / nav_href).as_posix()
+        if nav_path not in names:
+            candidates = [name for name in names if name.endswith("/" + Path(nav_href).name)]
+            if len(candidates) != 1:
+                raise RuntimeError("EPUB thiếu tài liệu điều hướng trong gói.")
+            nav_path = candidates[0]
+        nav = ElementTree.fromstring(archive.read(nav_path))
+        for anchor in nav.iter():
+            if anchor.tag.rsplit("}", 1)[-1] != "a":
+                continue
+            href = anchor.attrib.get("href", "").split("#", 1)[0]
+            if href and (Path(nav_path).parent / href).as_posix() not in names:
+                raise RuntimeError(f"Mục lục trỏ tới file không tồn tại: {href}")
+        if has_cover:
+            cover_items = [
+                attrs
+                for attrs in manifest.values()
+                if "cover-image" in attrs.get("properties", "").split()
+            ]
+            if len(cover_items) != 1:
+                raise RuntimeError("EPUB không khai báo đúng một ảnh bìa.")
+            cover_file = (Path(opf_dir) / cover_items[0]["href"]).as_posix()
+            cover_page = next(
+                (
+                    item_id
+                    for item_id, attrs in manifest.items()
+                    if Path(attrs.get("href", "")).name == "cover.xhtml"
+                ),
+                None,
+            )
+            spine_ids = {
+                node.attrib.get("idref", "")
+                for node in opf.iter()
+                if node.tag.rsplit("}", 1)[-1] == "itemref"
+            }
+            cover_page_path = (
+                (Path(opf_dir) / manifest[cover_page]["href"]).as_posix()
+                if cover_page
+                else ""
+            )
+            if cover_file not in names or cover_page_path not in names:
+                raise RuntimeError("EPUB thiếu ảnh bìa hoặc trang bìa.")
+            if cover_page not in spine_ids:
+                raise RuntimeError("Trang bìa không có trong thứ tự đọc EPUB.")
+
+
 def _group_blocks_into_chapters(
     blocks: list[DocumentBlock],
     lang_code: str,
@@ -174,6 +255,20 @@ def build_epub_file(
         except Exception:
             pass
 
+    if meta.source_type == "autopilot":
+        is_placeholder_title = book_title.lower() in {
+            workspace.book_id.lower(),
+            meta.asin.lower(),
+        } or book_title.lower().startswith("asin-")
+        if is_placeholder_title:
+            raise RuntimeError(
+                "Chưa xác định được tên sách. Hãy kiểm tra hoặc sửa metadata trước khi xuất EPUB."
+            )
+        if not book_author or book_author.lower() in {"unknown", "kindle"}:
+            raise RuntimeError(
+                "Chưa xác định được tác giả. Hãy kiểm tra hoặc sửa metadata trước khi xuất EPUB."
+            )
+
     if mode == "translated":
         tr_path = translated_doc_override or workspace.translated_doc_path(target_lang)
         if not tr_path.exists():
@@ -183,6 +278,28 @@ def build_epub_file(
         tr_doc = TranslatedDocument.model_validate(
             json.loads(tr_path.read_text(encoding="utf-8"))
         )
+        source_fingerprint = tr_doc.source_fingerprint
+        if workspace.merged_path.is_file():
+            source_doc = MergedDocument.model_validate(
+                json.loads(workspace.merged_path.read_text(encoding="utf-8"))
+            )
+            current_source_fingerprint = document_fingerprint(source_doc.blocks)
+            if (
+                source_doc.content_fingerprint
+                and source_doc.content_fingerprint != current_source_fingerprint
+            ):
+                raise RuntimeError(
+                    "Fingerprint dữ liệu OCR không khớp. Hãy chạy lại bước OCR trước khi xuất EPUB."
+                )
+            if source_doc.content_fingerprint and not tr_doc.source_fingerprint:
+                raise RuntimeError(
+                    "Bản dịch chưa lưu phiên bản dữ liệu OCR. Hãy dịch lại trước khi xuất EPUB."
+                )
+            if tr_doc.source_fingerprint and tr_doc.source_fingerprint != current_source_fingerprint:
+                raise RuntimeError(
+                    "Bản dịch không khớp với dữ liệu OCR hiện tại. Hãy dịch lại trước khi xuất EPUB."
+                )
+            source_fingerprint = current_source_fingerprint
         blocks = tr_doc.blocks
         lang_code = sanitize_bcp47(tr_doc.target_language or target_lang)
         cover_rel = tr_doc.cover_rel_path
@@ -196,6 +313,11 @@ def build_epub_file(
             json.loads(workspace.merged_path.read_text(encoding="utf-8"))
         )
         blocks = m_doc.blocks
+        source_fingerprint = document_fingerprint(m_doc.blocks)
+        if m_doc.content_fingerprint and m_doc.content_fingerprint != source_fingerprint:
+            raise RuntimeError(
+                "Fingerprint dữ liệu OCR không khớp. Hãy chạy lại bước OCR trước khi xuất EPUB."
+            )
         lang_code = sanitize_bcp47(m_doc.detected_language)
         cover_rel = m_doc.cover_rel_path
         suffix_tag = f"original-{lang_code}"
@@ -210,10 +332,17 @@ def build_epub_file(
     book.add_author(XML_CONTROL_CHARS_RE.sub("", book_author))
 
     # Attach Cover if present
-    custom_cover = workspace.assets_dir / "custom_cover.jpg"
-    cover_file = custom_cover if custom_cover.exists() else (workspace.root / cover_rel if cover_rel else None)
-    if cover_file and cover_file.is_file():
-        book.set_cover("images/cover.jpg", cover_file.read_bytes(), create_page=False)
+    cover_file = workspace.cover_path()
+    cover_page = None
+    if not cover_file or not cover_file.is_file():
+        raise RuntimeError("Chưa có ảnh bìa. Hãy chọn ảnh trong Đọc thử trước khi xuất EPUB.")
+    cover_href = "images/cover.jpg"
+    book.set_cover(cover_href, cover_file.read_bytes(), create_page=False)
+    cover_page = epub.EpubCoverHtml(
+        image_name=cover_href,
+        title=XML_CONTROL_CHARS_RE.sub("", book_title),
+    )
+    book.add_item(cover_page)
 
     # Stylesheet added cleanly via ebooklib item mechanism (no duplicate <link>)
     nav_css = epub.EpubItem(
@@ -333,7 +462,7 @@ def build_epub_file(
     nav_page = epub.EpubNav()
     nav_page.add_item(nav_css)
     book.add_item(nav_page)
-    book.spine = ["nav", *chapter_items]
+    book.spine = ["nav", *([cover_page] if cover_page else []), *chapter_items]
 
     workspace.exports_dir.mkdir(parents=True, exist_ok=True)
     if output_path is None:
@@ -342,5 +471,30 @@ def build_epub_file(
     else:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    epub.write_epub(str(output_path), book, {})
+    temp_path = output_path.with_name(f".{output_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        epub.write_epub(str(temp_path), book, {"raise_exceptions": True})
+        _validate_epub_package(
+            temp_path,
+            bool(cover_file),
+            XML_CONTROL_CHARS_RE.sub("", book_title),
+            XML_CONTROL_CHARS_RE.sub("", book_author),
+        )
+        os.replace(temp_path, output_path)
+        cover_fingerprint = hashlib.sha256(cover_file.read_bytes()).hexdigest()
+        atomic_write_json(
+            output_path.with_suffix(".json"),
+            {
+                "source_fingerprint": source_fingerprint,
+                "cover_fingerprint": cover_fingerprint,
+                "edition_fingerprint": document_fingerprint(blocks),
+                "title": book_title,
+                "author": book_author,
+                "mode": mode,
+                "language": lang_code,
+            },
+        )
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
     return output_path

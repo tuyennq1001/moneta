@@ -62,6 +62,17 @@
         </div>
       </section>
 
+      <!-- Shared Kindle Browser Session -->
+      <section id="browserSessionBanner" class="card browser-session-banner" style="display:none;" aria-live="polite">
+        <div>
+          <strong id="browserSessionTitle">Đang dùng trình duyệt Kindle</strong>
+          <p id="browserSessionDetails" class="banner-desc"></p>
+        </div>
+        <div class="banner-actions">
+          <button id="stopBrowserSessionBtn" type="button" class="btn btn-danger btn-sm">⏹ Dừng phiên Kindle</button>
+        </div>
+      </section>
+
       <!-- VIEW A: NEW BOOK / AUTOPILOT -->
       <section id="viewNew" class="view-section">
         <div class="card hero-card">
@@ -375,6 +386,7 @@
             <div class="reader-book-info">
               <strong id="readerBookTitle">Tên sách</strong>
               <span id="readerPartialPill" class="status-pill running" style="display:none;">Đang cập nhật</span>
+              <button id="readerCoverBtn" type="button" class="btn btn-secondary btn-sm">▣ Xem bìa</button>
             </div>
           </div>
 
@@ -437,6 +449,25 @@
             <img id="readerMainImg" src="" alt="Trang sách" />
           </div>
           <div id="readerThumbStrip" class="thumb-strip"></div>
+        </div>
+
+        <div id="readerCoverDialog" class="cover-dialog-backdrop" role="dialog" aria-modal="true" aria-labelledby="readerCoverTitle" style="display:none;">
+          <section class="cover-dialog card">
+            <div class="cover-dialog-heading">
+              <div>
+                <h2 id="readerCoverTitle">Ảnh bìa EPUB</h2>
+                <p id="readerCoverMetadata" class="muted-text"></p>
+              </div>
+              <button id="readerCoverCloseBtn" type="button" class="btn btn-secondary btn-sm" aria-label="Đóng">✕</button>
+            </div>
+            <div id="readerCoverLoading" class="cover-dialog-state" style="display:none;">Đang tải ảnh bìa…</div>
+            <div id="readerCoverEmpty" class="cover-dialog-state" style="display:none;">Chưa có ảnh bìa. Chọn ảnh để dùng cho các phiên bản sách.</div>
+            <img id="readerCoverImage" class="reader-cover-image" alt="Ảnh bìa sẽ dùng khi xuất EPUB" style="display:none;" />
+            <p id="readerCoverError" class="cover-dialog-error" role="status" style="display:none;"></p>
+            <button id="readerCoverRetryBtn" type="button" class="btn btn-secondary btn-sm" style="display:none;">Thử tải lại</button>
+            <label class="btn btn-primary btn-sm cover-file-label" for="readerCoverFile">Chọn / thay ảnh bìa</label>
+            <input id="readerCoverFile" type="file" accept="image/jpeg,image/png,image/webp" hidden />
+          </section>
         </div>
       </section>
     </main>

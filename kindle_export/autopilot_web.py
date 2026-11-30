@@ -7,6 +7,7 @@ import re
 import tarfile
 import threading
 import time
+import uuid
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -16,7 +17,12 @@ from urllib.parse import parse_qs, urlparse
 from .capture_mac import PageIngestTracker
 from .config import DATA_DIR
 from .models import DirectionType
-from .storage import BookWorkspace, analyze_page_image, atomic_write_json
+from .storage import (
+    BookWorkspace,
+    analyze_page_image,
+    atomic_write_json,
+    save_cover_image,
+)
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -24,8 +30,111 @@ CHROME_PROFILE_DIR = DATA_DIR / "chrome_profile"
 KINDLE_LIBRARY_CACHE = DATA_DIR / "kindle_library.json"
 CAPTURE_ACTIVITY_PATH = DATA_DIR / "capture_activity.json"
 
-_browser_profile_lock = threading.Lock()
 _activity_lock = threading.Lock()
+
+
+class BrowserProfileSessionManager:
+    """Own the shared Kindle Chrome profile and expose its cancellable session."""
+
+    def __init__(self) -> None:
+        self._profile_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._session: dict[str, Any] | None = None
+        self._stop_event: threading.Event | None = None
+
+    def acquire(
+        self,
+        owner: dict[str, Any],
+        stop_event: threading.Event | None = None,
+    ) -> tuple[str, threading.Event]:
+        with self._state_lock:
+            if not self._profile_lock.acquire(blocking=False):
+                current = self._session or {}
+                current_owner = current.get("owner") or {}
+                label = str(current_owner.get("label") or "tác vụ Kindle khác")
+                raise RuntimeError(
+                    f"Trình duyệt Kindle đang được dùng bởi {label}. "
+                    "Hãy đợi tác vụ đó xong hoặc bấm ‘Dừng phiên Kindle’."
+                )
+            token = uuid.uuid4().hex
+            active_stop_event = stop_event or threading.Event()
+            self._stop_event = active_stop_event
+            self._session = {
+                "token": token,
+                "owner": dict(owner),
+                "started_at": datetime.now().astimezone().isoformat(),
+                "stop_requested": active_stop_event.is_set(),
+            }
+            return token, active_stop_event
+
+    def release(self, token: str) -> None:
+        with self._state_lock:
+            if not self._session or self._session.get("token") != token:
+                return
+            self._session = None
+            self._stop_event = None
+            self._profile_lock.release()
+
+    def status(self) -> dict[str, Any]:
+        with self._state_lock:
+            session = self._session
+            if not session:
+                return {"active": False, "owner": None, "stop_requested": False}
+            return {
+                "active": True,
+                "owner": dict(session.get("owner") or {}),
+                "started_at": session.get("started_at", ""),
+                "stop_requested": bool(
+                    session.get("stop_requested")
+                    or (self._stop_event and self._stop_event.is_set())
+                ),
+            }
+
+    def request_stop(self) -> dict[str, Any]:
+        with self._state_lock:
+            if not self._session or not self._stop_event:
+                return {"stopping": False, "owner": None}
+            self._stop_event.set()
+            self._session["stop_requested"] = True
+            return {
+                "stopping": True,
+                "owner": dict(self._session.get("owner") or {}),
+            }
+
+
+_browser_sessions = BrowserProfileSessionManager()
+
+
+def get_browser_session_status() -> dict[str, Any]:
+    return _browser_sessions.status()
+
+
+def request_browser_session_stop() -> dict[str, Any]:
+    return _browser_sessions.request_stop()
+
+
+def _acquire_browser_lock(
+    operation: str,
+    label: str,
+    book_id: str = "",
+    asin: str = "",
+    job_id: str = "",
+    stop_event: threading.Event | None = None,
+) -> tuple[str, threading.Event]:
+    return _browser_sessions.acquire(
+        {
+            "operation": operation,
+            "label": label,
+            "book_id": book_id,
+            "asin": asin,
+            "job_id": job_id,
+        },
+        stop_event,
+    )
+
+
+def _release_browser_lock(token: str) -> None:
+    _browser_sessions.release(token)
 
 
 def get_today_capture_stats() -> dict[str, Any]:
@@ -114,6 +223,39 @@ def _interruptible_wait(page, total_ms: int, stop_event: threading.Event | None)
         page.wait_for_timeout(slice_ms)
         remaining -= slice_ms
 
+
+def _interruptible_sleep(total_seconds: float, stop_event: threading.Event) -> None:
+    deadline = time.monotonic() + max(0.0, total_seconds)
+    while not stop_event.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        stop_event.wait(min(0.25, remaining))
+
+
+def _wait_for_selector_interruptibly(
+    page,
+    selector: str,
+    timeout_ms: int,
+    stop_event: threading.Event,
+) -> bool:
+    deadline = time.monotonic() + max(0, timeout_ms) / 1000
+    while not stop_event.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            page.wait_for_selector(selector, timeout=max(1, min(500, int(remaining * 1000))))
+            return True
+        except Exception as exc:
+            if stop_event.is_set():
+                return False
+            if type(exc).__name__ != "TimeoutError":
+                raise
+    if stop_event.is_set():
+        return False
+    raise RuntimeError(f"Không thấy nội dung Kindle sau {timeout_ms // 1000} giây.")
+
 DOMAIN_MAP = {
     "amazon.co.jp": "read.amazon.co.jp",
     "www.amazon.co.jp": "read.amazon.co.jp",
@@ -176,14 +318,6 @@ def _get_sync_playwright():
     except ImportError:
         from playwright.sync_api import sync_playwright
         return sync_playwright
-
-
-def _acquire_browser_lock() -> None:
-    if not _browser_profile_lock.acquire(blocking=False):
-        raise RuntimeError(
-            "Đang có một phiên trình duyệt Kindle tự động khác đang chạy. "
-            "Hãy đợi hoàn tất hoặc bấm Dừng."
-        )
 
 
 def parse_kindle_target(
@@ -259,6 +393,30 @@ def normalize_kindle_authors(raw_authors: list[str] | None) -> str:
     return ", ".join(names) if names else "Unknown"
 
 
+def _cached_library_cover_url(asin: str, domain: str) -> str:
+    if not KINDLE_LIBRARY_CACHE.is_file():
+        return ""
+    try:
+        data = json.loads(KINDLE_LIBRARY_CACHE.read_text(encoding="utf-8"))
+        if str(data.get("domain") or "") != domain:
+            return ""
+        for book in data.get("books", []):
+            if str(book.get("asin") or "").upper() == asin.upper():
+                url = str(book.get("cover_url") or "").strip()
+                host = urlparse(url).hostname or ""
+                is_amazon_image_host = (
+                    host == "amazon.com"
+                    or host.endswith(".amazon.com")
+                    or host == "media-amazon.com"
+                    or host.endswith(".media-amazon.com")
+                )
+                if url.startswith("https://") and is_amazon_image_host:
+                    return url
+    except Exception:
+        pass
+    return ""
+
+
 def extract_render_tar_metadata(tar_bytes: bytes) -> dict[str, Any]:
     result: dict[str, Any] = {
         "title": "",
@@ -315,12 +473,21 @@ def open_amazon_login(
     timeout_sec: int = 300,
     stop_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
+    job_id: str = "",
 ) -> dict[str, Any]:
     stopped = {"authenticated": False, "stopped": True, "domain": domain}
     if stop_event and stop_event.is_set():
         return stopped
-    _acquire_browser_lock()
+    session_token, active_stop_event = _acquire_browser_lock(
+        operation="amazon_login",
+        label="Đăng nhập Amazon",
+        book_id="__amazon_auth__",
+        job_id=job_id,
+        stop_event=stop_event,
+    )
     try:
+        if active_stop_event.is_set():
+            return {"authenticated": False, "stopped": True, "domain": domain}
         CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
         sync_playwright = _get_sync_playwright()
         target_url = f"https://{domain}/kindle-library"
@@ -347,17 +514,22 @@ def open_amazon_login(
             )
             page = None
             try:
-                if stop_event and stop_event.is_set():
+                if active_stop_event.is_set():
                     return stopped
                 page = context.pages[0] if context.pages else context.new_page()
                 page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
 
                 deadline = time.monotonic() + timeout_sec
                 while time.monotonic() < deadline:
-                    if (stop_event and stop_event.is_set()) or page.is_closed():
+                    if active_stop_event.is_set():
                         return stopped
 
-                    cur_url = page.url or ""
+                    try:
+                        if page.is_closed():
+                            return stopped
+                        cur_url = page.url or ""
+                    except Exception:
+                        return stopped
                     parsed = urlparse(cur_url)
                     if (
                         "read.amazon." in parsed.netloc.lower()
@@ -365,9 +537,16 @@ def open_amazon_login(
                         and not _is_auth_redirect(cur_url)
                     ):
                         # Give Chrome time to save cookies while processing browser events.
-                        _interruptible_wait(page, 2000, stop_event)
-                        if (stop_event and stop_event.is_set()) or page.is_closed():
+                        _interruptible_wait(page, 2000, active_stop_event)
+                        if active_stop_event.is_set() or page.is_closed():
                             return stopped
+                        if progress_cb:
+                            progress_cb(
+                                {
+                                    "phase": "login",
+                                    "message": f"Đã lưu phiên đăng nhập Amazon ({domain}) thành công!",
+                                }
+                            )
                         return {"authenticated": True, "domain": domain}
 
                     # The sync API dispatches events during browser calls. The URL and
@@ -376,7 +555,7 @@ def open_amazon_login(
 
                 raise RuntimeError("Hết thời gian chờ đăng nhập Amazon (timeout).")
             except Exception:
-                if (stop_event and stop_event.is_set()) or (page and page.is_closed()):
+                if active_stop_event.is_set() or (page and page.is_closed()):
                     return stopped
                 raise
             finally:
@@ -385,14 +564,26 @@ def open_amazon_login(
                 except Exception:
                     pass
     finally:
-        _browser_profile_lock.release()
+        _release_browser_lock(session_token)
 
 
 def sync_kindle_library(
-    domain: str = "read.amazon.co.jp", headless: bool = False
+    domain: str = "read.amazon.co.jp",
+    headless: bool = False,
+    stop_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+    job_id: str = "",
 ) -> list[dict[str, str]]:
-    _acquire_browser_lock()
+    session_token, active_stop_event = _acquire_browser_lock(
+        operation="library_sync",
+        label="Đồng bộ thư viện Kindle",
+        book_id="__amazon_library__",
+        job_id=job_id,
+        stop_event=stop_event,
+    )
     try:
+        if active_stop_event.is_set():
+            raise RuntimeError("Đã dừng đồng bộ thư viện Kindle.")
         CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
         sync_playwright = _get_sync_playwright()
         target_url = f"https://{domain}/kindle-library"
@@ -411,8 +602,12 @@ def sync_kindle_library(
             )
             try:
                 page = context.pages[0] if context.pages else context.new_page()
+                if progress_cb:
+                    progress_cb({"phase": "library", "message": "Đang mở thư viện Kindle…"})
                 page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-                time.sleep(3.5)
+                _interruptible_sleep(3.5, active_stop_event)
+                if active_stop_event.is_set():
+                    raise RuntimeError("Đã dừng đồng bộ thư viện Kindle.")
 
                 if _is_auth_redirect(page.url):
                     raise RuntimeError(
@@ -421,8 +616,13 @@ def sync_kindle_library(
 
                 # Scroll twice to trigger lazy-loaded library tiles
                 for _ in range(2):
+                    if active_stop_event.is_set():
+                        raise RuntimeError("Đã dừng đồng bộ thư viện Kindle.")
                     page.evaluate("window.scrollBy(0, 900)")
-                    time.sleep(1.0)
+                    _interruptible_sleep(1.0, active_stop_event)
+
+                if active_stop_event.is_set():
+                    raise RuntimeError("Đã dừng đồng bộ thư viện Kindle.")
 
                 raw_items = page.evaluate(
                     """() => {
@@ -468,6 +668,9 @@ def sync_kindle_library(
                         }
                     )
 
+                if active_stop_event.is_set():
+                    raise RuntimeError("Đã dừng đồng bộ thư viện Kindle.")
+
                 atomic_write_json(
                     KINDLE_LIBRARY_CACHE,
                     {"domain": domain, "books": books},
@@ -479,7 +682,7 @@ def sync_kindle_library(
                 except Exception:
                     pass
     finally:
-        _browser_profile_lock.release()
+        _release_browser_lock(session_token)
 
 
 def _should_replace_placeholder_title(current_title: str, asin: str) -> bool:
@@ -609,6 +812,7 @@ def _rewind_to_book_beginning(
     publisher_meta: dict[str, Any],
     domain: str = "",
     progress_cb: ProgressCallback | None = None,
+    stop_event: threading.Event | None = None,
 ) -> tuple[DirectionType, bool]:
     if progress_cb:
         progress_cb(
@@ -623,7 +827,7 @@ def _rewind_to_book_beginning(
     # Hover top center to reveal reader header chrome
     try:
         page.mouse.move(640, 20)
-        page.wait_for_timeout(450)
+        _interruptible_wait(page, 450, stop_event)
     except Exception:
         pass
 
@@ -645,13 +849,18 @@ def _rewind_to_book_beginning(
     first_is_cover = first_pos == 0 or first_label in ("表紙", "cover", "bìa", "bia")
 
     toc_clicked = False
+    prev_src = ""
+    try:
+        prev_src = page.locator(img_selector).first.get_attribute("src", timeout=1000) or ""
+    except Exception:
+        pass
     if toc_btn.count() > 0:
         try:
             toc_btn.click(timeout=3000)
             first_toc = page.locator("button.toc-item-button, ion-item.toc-item").first
             first_toc.wait_for(state="visible", timeout=3000)
             first_toc.click(timeout=3000)
-            page.wait_for_timeout(500)
+            _interruptible_wait(page, 500, stop_event)
             toc_clicked = True
         except Exception:
             toc_clicked = False
@@ -663,7 +872,18 @@ def _rewind_to_book_beginning(
     except Exception:
         pass
 
-    page.wait_for_timeout(600)
+    # Wait for updated Cover / first page image
+    deadline = time.monotonic() + 4.5
+    src_deadline = time.monotonic() + 2.5
+    while time.monotonic() < deadline and not (stop_event and stop_event.is_set()):
+        try:
+            new_src = page.locator(img_selector).first.get_attribute("src", timeout=500) or ""
+            if new_src and (not prev_src or new_src != prev_src or time.monotonic() >= src_deadline):
+                break
+        except Exception:
+            pass
+        _interruptible_wait(page, 80, stop_event)
+    _interruptible_wait(page, 600, stop_event)
 
     # Re-detect authoritative reading direction after TOC navigation
     effective_dir = _detect_live_reading_direction(page, publisher_meta, domain)
@@ -677,6 +897,8 @@ def _rewind_to_book_beginning(
             'button[aria-label="Previous page"], button[title="Previous page"]'
         ).first
         for _ in range(100):
+            if stop_event and stop_event.is_set():
+                break
             try:
                 if previous.count() == 0:
                     break
@@ -695,7 +917,7 @@ def _rewind_to_book_beginning(
             _click_or_press_turn(page, "prev", prev_key)
             changed = False
             step_wait = time.monotonic() + 1.5
-            while time.monotonic() < step_wait:
+            while time.monotonic() < step_wait and not (stop_event and stop_event.is_set()):
                 try:
                     cur_src = page.locator(img_selector).first.get_attribute("src", timeout=400) or ""
                     if cur_src and cur_src != before_src:
@@ -703,7 +925,7 @@ def _rewind_to_book_beginning(
                         break
                 except Exception:
                     pass
-                page.wait_for_timeout(60)
+                _interruptible_wait(page, 60, stop_event)
             if not changed:
                 try:
                     aria_disabled = (previous.get_attribute("aria-disabled") or "").lower()
@@ -712,7 +934,7 @@ def _rewind_to_book_beginning(
                 except Exception:
                     start_verified = False
                 break
-            page.wait_for_timeout(250)
+            _interruptible_wait(page, 250, stop_event)
         else:
             start_verified = False
 
@@ -723,6 +945,7 @@ def _capture_current_frame_bytes(
     page,
     img_selector: str,
     captured_blobs: dict[str, bytes],
+    stop_event: threading.Event | None = None,
 ) -> bytes:
     prev_src: str | None = None
     png_bytes: bytes | None = None
@@ -735,11 +958,11 @@ def _capture_current_frame_bytes(
 
     if prev_src:
         wait_end = time.monotonic() + 2.0
-        while time.monotonic() < wait_end:
+        while time.monotonic() < wait_end and not (stop_event and stop_event.is_set()):
             if prev_src in captured_blobs:
                 png_bytes = captured_blobs[prev_src]
                 break
-            page.wait_for_timeout(50)
+            _interruptible_wait(page, 50, stop_event)
 
     if png_bytes is None:
         renderer_loc = page.locator("#kr-renderer").first
@@ -764,11 +987,25 @@ def run_web_autopilot_capture(
     stop_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
     on_page_saved: Callable[[Path], None] | None = None,
+    job_id: str = "",
 ) -> dict[str, Any]:
-    _acquire_browser_lock()
+    session_token, active_stop_event = _acquire_browser_lock(
+        operation="autopilot_capture",
+        label=f"Lấy trang Kindle {asin.upper()}",
+        book_id=workspace.book_id,
+        asin=asin.upper(),
+        job_id=job_id,
+        stop_event=stop_event,
+    )
     capture_backup_created = False
     need_ordered_recapture = False
     try:
+        if active_stop_event.is_set():
+            return {
+                "stopped": True,
+                "saved_pages": 0,
+                "total_pages": len(workspace.list_pages()),
+            }
         CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
         workspace.ensure_dirs()
         sync_playwright = _get_sync_playwright()
@@ -835,6 +1072,15 @@ def run_web_autopilot_capture(
                 ],
             )
             try:
+                cached_cover_url = _cached_library_cover_url(asin, domain)
+                if cached_cover_url and not (workspace.assets_dir / "custom_cover.jpg").is_file():
+                    try:
+                        cover_response = context.request.get(cached_cover_url, timeout=15000)
+                        if cover_response.ok:
+                            save_cover_image(workspace, cover_response.body())
+                    except Exception:
+                        pass
+
                 context.add_init_script(INIT_BLOB_HOOK_JS)
                 page = context.pages[0] if context.pages else context.new_page()
 
@@ -914,7 +1160,9 @@ def run_web_autopilot_capture(
 
                 reader_url = f"https://{domain}/?asin={asin}"
                 page.goto(reader_url, wait_until="domcontentloaded", timeout=45000)
-                time.sleep(1.5)
+                _interruptible_wait(page, 1500, active_stop_event)
+                if active_stop_event.is_set():
+                    return {"stopped": True, "saved_pages": 0, "total_pages": len(workspace.list_pages())}
 
                 if _is_auth_redirect(page.url):
                     raise RuntimeError(
@@ -923,11 +1171,19 @@ def run_web_autopilot_capture(
                     )
 
                 img_selector = "#kr-renderer .kg-full-page-img img"
-                page.wait_for_selector(
+                if active_stop_event.is_set():
+                    return {"stopped": True, "saved_pages": 0, "total_pages": len(workspace.list_pages())}
+                selector_ready = _wait_for_selector_interruptibly(
+                    page,
                     f"{img_selector}, #kr-renderer canvas, #kr-renderer",
-                    timeout=45000,
+                    45000,
+                    active_stop_event,
                 )
-                time.sleep(0.8)
+                if not selector_ready:
+                    return {"stopped": True, "saved_pages": 0, "total_pages": len(workspace.list_pages())}
+                _interruptible_wait(page, 800, active_stop_event)
+                if active_stop_event.is_set():
+                    return {"stopped": True, "saved_pages": 0, "total_pages": len(workspace.list_pages())}
 
                 if _is_auth_redirect(page.url):
                     raise RuntimeError(
@@ -956,6 +1212,7 @@ def run_web_autopilot_capture(
                         publisher_meta,
                         domain=domain,
                         progress_cb=progress_cb,
+                        stop_event=active_stop_event,
                     )
                     if not start_verified:
                         raise RuntimeError(
@@ -963,6 +1220,8 @@ def run_web_autopilot_capture(
                             "Đã dừng trước khi lấy trang để tránh tạo EPUB thiếu chương. "
                             "Hãy mở Mục lục trong Kindle và kiểm tra mục đầu tiên là Trang bìa."
                         )
+                    if active_stop_event.is_set():
+                        return {"stopped": True, "saved_pages": 0, "total_pages": len(workspace.list_pages())}
                     cur_meta = workspace.load_metadata()
                     cur_meta.started_from_beginning = True
                     cur_meta.capture_start_verified = True
@@ -971,7 +1230,15 @@ def run_web_autopilot_capture(
                     workspace.save_metadata(cur_meta)
                 elif cur_meta.started_from_beginning and len(workspace.list_pages()) > 0:
                     try:
-                        cur_bytes = _capture_current_frame_bytes(page, img_selector, captured_blobs)
+                        cur_bytes = _capture_current_frame_bytes(
+                            page, img_selector, captured_blobs, active_stop_event
+                        )
+                        if active_stop_event.is_set():
+                            return {
+                                "stopped": True,
+                                "saved_pages": 0,
+                                "total_pages": len(workspace.list_pages()),
+                            }
                         cur_md5 = analyze_page_image(cur_bytes)["md5"]
                         if cur_md5 not in tracker.seen_md5s:
                             effective_dir, start_verified = _rewind_to_book_beginning(
@@ -981,6 +1248,7 @@ def run_web_autopilot_capture(
                                 publisher_meta,
                                 domain=domain,
                                 progress_cb=progress_cb,
+                                stop_event=active_stop_event,
                             )
                             if not start_verified:
                                 raise RuntimeError(
@@ -990,9 +1258,13 @@ def run_web_autopilot_capture(
                             cur_meta = workspace.load_metadata()
                             cur_meta.started_from_beginning = True
                             cur_meta.capture_start_verified = True
+                            if active_stop_event.is_set():
+                                return {"stopped": True, "saved_pages": 0, "total_pages": len(workspace.list_pages())}
                             if direction not in ("left", "right"):
                                 cur_meta.reading_direction = effective_dir
                             workspace.save_metadata(cur_meta)
+                    except RuntimeError:
+                        raise
                     except Exception:
                         pass
 
@@ -1002,7 +1274,7 @@ def run_web_autopilot_capture(
                 recorded_activity = False
 
                 while tracker.saved_in_session < max_pages:
-                    if stop_event and stop_event.is_set():
+                    if active_stop_event.is_set():
                         if capture_backup_created:
                             workspace.restore_capture_state_backup()
                             capture_backup_created = False
@@ -1033,7 +1305,7 @@ def run_web_autopilot_capture(
                     if prev_src:
                         # Wait up to 2.5s for async blob hook delivery; keep blob intact (do not pop!)
                         wait_end = time.monotonic() + 2.5
-                        while time.monotonic() < wait_end:
+                        while time.monotonic() < wait_end and not active_stop_event.is_set():
                             if prev_src in captured_blobs:
                                 png_bytes = captured_blobs[prev_src]
                                 while len(captured_blobs) > 40:
@@ -1042,7 +1314,7 @@ def run_web_autopilot_capture(
                                         break
                                     del captured_blobs[oldest_key]
                                 break
-                            page.wait_for_timeout(50)
+                            _interruptible_wait(page, 50, active_stop_event)
 
                     if png_bytes is None:
                         renderer_loc = page.locator("#kr-renderer").first
@@ -1134,7 +1406,7 @@ def run_web_autopilot_capture(
                     if prev_src:
                         poll_deadline = time.monotonic() + 4.5
                         while time.monotonic() < poll_deadline:
-                            if stop_event and stop_event.is_set():
+                            if active_stop_event.is_set():
                                 break
                             try:
                                 new_src = img_loc.get_attribute("src", timeout=500)
@@ -1164,7 +1436,7 @@ def run_web_autopilot_capture(
                                     "total": max_pages,
                                 }
                             )
-                    _interruptible_wait(page, pause_ms, stop_event)
+                    _interruptible_wait(page, pause_ms, active_stop_event)
 
                 if reached_end:
                     meta_end = workspace.load_metadata()
@@ -1197,4 +1469,4 @@ def run_web_autopilot_capture(
             workspace.restore_capture_state_backup()
         raise
     finally:
-        _browser_profile_lock.release()
+        _release_browser_lock(session_token)

@@ -8,9 +8,9 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 from kindle_export.capture_mac import PageIngestTracker
-from kindle_export.models import CachedPageOCR, DocumentBlock, OCRBlock, TranslatedDocument
+from kindle_export.models import CachedPageOCR, DocumentBlock, MergedDocument, OCRBlock, TranslatedDocument
 from kindle_export.server import app
-from kindle_export.storage import BookWorkspace, atomic_write_json
+from kindle_export.storage import BookWorkspace, atomic_write_json, document_fingerprint, save_cover_image
 
 
 def _make_img(marker: str) -> bytes:
@@ -71,6 +71,7 @@ def test_translated_autopilot_auto_builds_original_and_supports_live_preview(
         workspace.ensure_dirs()
         (workspace.pages_dir / "page_0001.png").write_bytes(_make_img("P1"))
         (workspace.pages_dir / "page_0002.png").write_bytes(_make_img("P2"))
+        save_cover_image(workspace, _make_img("COVER"))
         meta = workspace.load_metadata()
         meta.title = "カエルの楽園"
         meta.author = "百田尚樹"
@@ -107,6 +108,11 @@ def test_translated_autopilot_auto_builds_original_and_supports_live_preview(
             source_language="ja",
             target_language=target_lang,
             translation_id=translation_id,
+            source_fingerprint=document_fingerprint(
+                MergedDocument.model_validate_json(
+                    workspace.merged_path.read_text(encoding="utf-8")
+                ).blocks
+            ),
             blocks=[
                 DocumentBlock(id="b00001", type="heading", level=1, text="Chương 1"),
                 DocumentBlock(id="b00002", type="paragraph", text="Nội dung trang 1 và 2."),
@@ -245,6 +251,7 @@ def test_same_language_translation_guard(tmp_path: Path, monkeypatch) -> None:
     def _fake_capture(workspace: BookWorkspace, asin: str, **kwargs):
         workspace.ensure_dirs()
         (workspace.pages_dir / "page_0001.png").write_bytes(_make_img("JA_BOOK"))
+        save_cover_image(workspace, _make_img("COVER"))
         meta = workspace.load_metadata()
         meta.title = "テスト書籍"
         meta.author = "著者"
