@@ -109,17 +109,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     private func setupWindow() {
         let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let width: CGFloat = min(1240, max(960, screenFrame.width * 0.84))
-        let height: CGFloat = min(840, max(660, screenFrame.height * 0.86))
-        let rect = NSRect(
-            x: screenFrame.midX - width / 2,
-            y: screenFrame.midY - height / 2,
-            width: width,
-            height: height
-        )
-
         window = NSWindow(
-            contentRect: rect,
+            contentRect: screenFrame,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -127,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.title = appTitle
         window.minSize = NSSize(width: 900, height: 620)
         window.isReleasedWhenClosed = false
+        window.setFrame(screenFrame, display: false)
 
         let config = WKWebViewConfiguration()
         #if DEBUG

@@ -7,6 +7,7 @@ import re
 import shutil
 import threading
 import unicodedata
+import uuid
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -16,9 +17,11 @@ from PIL import Image, ImageStat
 
 from .config import BOOKS_DIR
 from .capture_validation import validate_capture_files
+from .epub_source import parse_epub_source
 from .models import BookMetadata, MergedDocument, TranslatedDocument, utc_now_iso
 
 _BATCH_TOTAL_CACHE: dict[tuple[str, float], int] = {}
+_SOURCE_VERSION_LOCK = threading.Lock()
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
 _LANG_NAME_TO_CODE = {
@@ -270,6 +273,302 @@ class BookWorkspace:
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", translation_id) or "translation"
         return self.cache_dir / "translation_versions" / safe_lang / f"{safe_id}.json"
 
+    @property
+    def source_versions_dir(self) -> Path:
+        return self.cache_dir / "source_versions"
+
+    @property
+    def source_versions_index_path(self) -> Path:
+        return self.source_versions_dir / "index.json"
+
+    def source_version_document_path(self, source_version_id: str) -> Path:
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", source_version_id)
+        if not safe_id or safe_id != source_version_id:
+            raise ValueError("Mã phiên bản nguồn không hợp lệ.")
+        return self.source_versions_dir / f"{safe_id}.json"
+
+    def _source_version_index(self) -> list[dict[str, Any]]:
+        try:
+            data = json.loads(self.source_versions_index_path.read_text(encoding="utf-8"))
+            versions = data.get("versions", []) if isinstance(data, dict) else []
+            return [entry for entry in versions if isinstance(entry, dict)]
+        except Exception:
+            return []
+
+    def save_source_version(
+        self,
+        document: MergedDocument,
+        source_format: str,
+        label: str,
+        source_version_id: str | None = None,
+        is_complete: bool = False,
+        artifact_filename: str = "",
+        artifact_updated_at: float = 0.0,
+    ) -> dict[str, Any]:
+        if source_format not in {"ocr", "markdown", "epub"}:
+            raise ValueError("Định dạng nguồn không được hỗ trợ.")
+        fingerprint = document_fingerprint(document.blocks)
+        version_id = source_version_id or (
+            f"ocr-{fingerprint[:16]}"
+            if source_format == "ocr"
+            else f"{source_format[:2]}-{uuid.uuid4().hex[:12]}"
+        )
+        path = self.source_version_document_path(version_id)
+        with _SOURCE_VERSION_LOCK:
+            versions = self._source_version_index()
+            existing = next(
+                (entry for entry in versions if entry.get("source_version_id") == version_id),
+                None,
+            )
+            if not path.is_file():
+                saved_document = document.model_copy(
+                    update={
+                        "content_fingerprint": fingerprint,
+                        "source_version_id": version_id,
+                        "source_label": label,
+                        "source_format": source_format,
+                    }
+                )
+                atomic_write_json(path, saved_document.model_dump())
+            else:
+                try:
+                    saved_document = MergedDocument.model_validate(
+                        json.loads(path.read_text(encoding="utf-8"))
+                    )
+                    if source_format == "epub" and (
+                        saved_document.source_format != source_format
+                        or saved_document.source_label != label
+                    ):
+                        saved_document = saved_document.model_copy(
+                            update={
+                                "source_version_id": version_id,
+                                "source_label": label,
+                                "source_format": source_format,
+                            }
+                        )
+                        atomic_write_json(path, saved_document.model_dump())
+                except Exception:
+                    pass
+            changed = existing is None
+            info = existing or {
+                "source_version_id": version_id,
+                "label": label,
+                "source_format": source_format,
+                "language": _normalize_lang_code(document.detected_language)
+                or document.detected_language,
+                "created_at": utc_now_iso(),
+                "content_fingerprint": fingerprint,
+                "block_count": len(document.blocks),
+                "total_pages": document.total_pages,
+                "is_complete": source_format in {"markdown", "epub"} or is_complete,
+            }
+            if source_format == "epub" and info.get("label") != label:
+                info["label"] = label
+                changed = True
+            if artifact_filename and info.get("artifact_filename") != artifact_filename:
+                info["artifact_filename"] = artifact_filename
+                changed = True
+            if artifact_updated_at and info.get("artifact_updated_at") != artifact_updated_at:
+                info["artifact_updated_at"] = artifact_updated_at
+                changed = True
+            if existing is not None and (
+                source_format in {"markdown", "epub"} or is_complete
+            ):
+                if not existing.get("is_complete"):
+                    info["is_complete"] = True
+                    changed = True
+            if changed:
+                if existing is None:
+                    versions.append(info)
+                atomic_write_json(self.source_versions_index_path, {"versions": versions})
+        return dict(info)
+
+    def _register_original_epub_source(self, epub_path: Path) -> dict[str, Any] | None:
+        manifest_path = epub_path.with_suffix(".json")
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                manifest = {}
+        except Exception:
+            manifest = {}
+
+        existing_id = str(manifest.get("source_version_id") or "")
+        if manifest.get("source_format") == "epub" and existing_id:
+            try:
+                source_path = self.source_version_document_path(existing_id)
+                if source_path.is_file():
+                    indexed = next(
+                        (
+                            entry
+                            for entry in self._source_version_index()
+                            if entry.get("source_version_id") == existing_id
+                        ),
+                        None,
+                    )
+                    if indexed:
+                        document = self.load_source_version(existing_id)
+                        return self.save_source_version(
+                            document,
+                            "epub",
+                            f"Bản gốc EPUB · {epub_path.name}",
+                            source_version_id=existing_id,
+                            is_complete=True,
+                            artifact_filename=epub_path.name,
+                            artifact_updated_at=epub_path.stat().st_mtime,
+                        )
+            except ValueError:
+                pass
+
+        document: MergedDocument | None = None
+        expected_fingerprint = str(manifest.get("source_fingerprint") or "")
+        old_source_id = str(manifest.get("source_version_id") or "")
+        if expected_fingerprint and old_source_id:
+            try:
+                candidate = self.load_source_version(old_source_id)
+                if document_fingerprint(candidate.blocks) == expected_fingerprint:
+                    document = candidate
+            except Exception:
+                pass
+        if document is None and expected_fingerprint and self.merged_path.is_file():
+            try:
+                candidate = MergedDocument.model_validate(
+                    json.loads(self.merged_path.read_text(encoding="utf-8"))
+                )
+                if document_fingerprint(candidate.blocks) == expected_fingerprint:
+                    document = candidate
+            except Exception:
+                pass
+        if document is None:
+            try:
+                document = parse_epub_source(
+                    epub_path,
+                    book_id=self.book_id,
+                    assets_dir=self.assets_dir,
+                    workspace_root=self.root,
+                    language_hint=str(manifest.get("language") or ""),
+                    total_pages=len(self.list_pages()),
+                )
+            except Exception:
+                return None
+
+        artifact_hash = hashlib.sha256(epub_path.read_bytes()).hexdigest()
+        source_version_id = f"epub-{artifact_hash[:20]}"
+        label = f"Bản gốc EPUB · {epub_path.name}"
+        document = document.model_copy(
+            update={
+                "source_version_id": source_version_id,
+                "source_label": label,
+                "source_format": "epub",
+            }
+        )
+        info = self.save_source_version(
+            document,
+            "epub",
+            label,
+            source_version_id=source_version_id,
+            is_complete=True,
+            artifact_filename=epub_path.name,
+            artifact_updated_at=epub_path.stat().st_mtime,
+        )
+        manifest.update(
+            {
+                "source_version_id": source_version_id,
+                "source_format": "epub",
+                "source_document_fingerprint": document_fingerprint(document.blocks),
+            }
+        )
+        atomic_write_json(manifest_path, manifest)
+        return info
+
+    def load_source_version(self, source_version_id: str) -> MergedDocument:
+        path = self.source_version_document_path(source_version_id)
+        if not path.is_file():
+            raise FileNotFoundError(f"Không tìm thấy phiên bản nguồn '{source_version_id}'.")
+        return MergedDocument.model_validate(json.loads(path.read_text(encoding="utf-8")))
+
+    def list_source_versions(self) -> list[dict[str, Any]]:
+        if self.merged_path.is_file():
+            try:
+                current = MergedDocument.model_validate(
+                    json.loads(self.merged_path.read_text(encoding="utf-8"))
+                )
+                fingerprint = document_fingerprint(current.blocks)
+                current_id = f"ocr-{fingerprint[:16]}"
+                page_count = len(self.list_pages())
+                meta = self.load_metadata()
+                current_complete = bool(
+                    meta.capture_complete
+                    and page_count > 0
+                    and current.total_pages >= page_count
+                )
+                if meta.source_type == "autopilot":
+                    validation = validate_capture_files(
+                        self.merged_path, self.cache_dir / "publisher_meta.json"
+                    )
+                    validation_status = str(validation.get("status") or "unknown")
+                    current_complete = current_complete and validation_status != "incomplete" and bool(
+                        meta.capture_start_verified or validation_status == "verified"
+                    )
+                self.save_source_version(
+                    current,
+                    "ocr",
+                    "OCR hiện tại",
+                    current_id,
+                    is_complete=current_complete,
+                )
+            except Exception:
+                current_id = ""
+        else:
+            current_id = ""
+
+        original_epubs = sorted(
+            (
+                path
+                for path in self.exports_dir.glob("*.epub")
+                if re.search(
+                    r"_original(?:-[a-z]{2,3})?(?:-confirmed-[a-z0-9]+)?$",
+                    path.stem,
+                    re.IGNORECASE,
+                )
+            ),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        ) if self.exports_dir.exists() else []
+        for original_epub in original_epubs:
+            self._register_original_epub_source(original_epub)
+        if original_epubs:
+            try:
+                latest_manifest = json.loads(
+                    original_epubs[0].with_suffix(".json").read_text(encoding="utf-8")
+                )
+                latest_id = str(latest_manifest.get("source_version_id") or "")
+                if latest_id:
+                    current_id = latest_id
+            except Exception:
+                pass
+
+        records = self._source_version_index()
+        available: list[dict[str, Any]] = []
+        for entry in records:
+            version_id = str(entry.get("source_version_id") or "")
+            if not version_id:
+                continue
+            try:
+                if not self.source_version_document_path(version_id).is_file():
+                    continue
+            except ValueError:
+                continue
+            available.append(
+                {
+                    **entry,
+                    "is_current": version_id == current_id,
+                    "is_complete": entry.get("source_format") == "markdown"
+                    or entry.get("source_format") == "epub"
+                    or bool(entry.get("is_complete")),
+                }
+            )
+        return sorted(available, key=lambda entry: _history_timestamp(entry.get("created_at")), reverse=True)
+
     def cover_path(self) -> Path | None:
         custom_cover = self.assets_dir / "custom_cover.jpg"
         if custom_cover.is_file():
@@ -506,17 +805,50 @@ class BookWorkspace:
             return None
         doc = self.translated_doc_path(lang)
         doc_mtime = doc.stat().st_mtime if doc.exists() else 0.0
-        done = 0
-        for bf in tdir.glob("batch_*.json"):
-            try:
-                if bf.stat().st_mtime > doc_mtime:
-                    done += 1
-            except OSError:
-                continue
-        if done == 0:
+        cache_dirs = [tdir]
+        source_cache_dir = tdir / "sources"
+        if source_cache_dir.is_dir():
+            cache_dirs.extend(path for path in source_cache_dir.iterdir() if path.is_dir())
+        partial_candidates: list[tuple[float, Path, int]] = []
+        for cache_dir in cache_dirs:
+            newer_batches = []
+            for bf in cache_dir.glob("batch_*.json"):
+                try:
+                    if bf.stat().st_mtime > doc_mtime:
+                        newer_batches.append(bf)
+                except OSError:
+                    continue
+            if newer_batches:
+                partial_candidates.append(
+                    (max(path.stat().st_mtime for path in newer_batches), cache_dir, len(newer_batches))
+                )
+        if not partial_candidates:
             return None
+        _, partial_dir, done = max(partial_candidates, key=lambda candidate: candidate[0])
         total = 0
-        if self.merged_path.exists():
+        source_fingerprint_prefix = (
+            partial_dir.name if partial_dir.parent.name == "sources" else ""
+        )
+        if source_fingerprint_prefix:
+            for entry in self._source_version_index():
+                if not str(entry.get("content_fingerprint") or "").startswith(
+                    source_fingerprint_prefix
+                ):
+                    continue
+                try:
+                    source_doc = self.load_source_version(
+                        str(entry.get("source_version_id") or "")
+                    )
+                    from .translator import _make_batches, _split_into_chapters
+
+                    total = sum(
+                        len(_make_batches(chapter))
+                        for chapter in _split_into_chapters(source_doc.blocks)
+                    )
+                    break
+                except Exception:
+                    continue
+        if not total and self.merged_path.exists():
             mt = self.merged_path.stat().st_mtime
             key = (str(self.merged_path), mt)
             total = _BATCH_TOTAL_CACHE.get(key, 0)
@@ -570,6 +902,18 @@ class BookWorkspace:
                 )
             except Exception:
                 continue
+        translation_source_fingerprints: dict[str, str] = {}
+        for lang, translated_doc in translated_docs.items():
+            if translated_doc.source_version_id:
+                try:
+                    version_doc = self.load_source_version(translated_doc.source_version_id)
+                    version_fingerprint = document_fingerprint(version_doc.blocks)
+                    if translated_doc.source_fingerprint == version_fingerprint:
+                        translation_source_fingerprints[lang] = version_fingerprint
+                except Exception:
+                    continue
+            elif source_fingerprint and translated_doc.source_fingerprint == source_fingerprint:
+                translation_source_fingerprints[lang] = source_fingerprint
         cover_path = self.cover_path()
         cover_fingerprint = (
             hashlib.sha256(cover_path.read_bytes()).hexdigest() if cover_path else ""
@@ -605,7 +949,7 @@ class BookWorkspace:
                     }
                 )
                 stem = ep.stem
-                if re.search(r"_original(?:-[a-z]{2,3})?$", stem):
+                if re.search(r"_original(?:-[a-z]{2,3})?(?:-confirmed-[a-z0-9]+)?$", stem):
                     is_current = self.export_is_current(
                         ep,
                         source_fingerprint,
@@ -632,6 +976,8 @@ class BookWorkspace:
                             "translation_id": version.get("translation_id", ""),
                             "provider": version.get("provider", ""),
                             "model": version.get("model", ""),
+                            "source_version_id": version.get("source_version_id", ""),
+                            "source_version_label": version.get("source_version_label", ""),
                             "style": version.get("resolved_translation_style")
                             or version.get("translation_style", ""),
                         }
@@ -644,12 +990,14 @@ class BookWorkspace:
                             translated_doc = translated_docs.get(lang_k)
                             translation_is_current = bool(
                                 translated_doc
-                                and source_fingerprint
-                                and translated_doc.source_fingerprint == source_fingerprint
+                                and translation_source_fingerprints.get(lang_k)
+                            )
+                            translation_source_fingerprint = translation_source_fingerprints.get(
+                                lang_k, ""
                             )
                             is_current = translation_is_current and self.export_is_current(
                                 ep,
-                                source_fingerprint,
+                                translation_source_fingerprint,
                                 cover_fingerprint,
                                 document_fingerprint(translated_doc.blocks) if translated_doc else "",
                                 mode="translated",
@@ -661,7 +1009,29 @@ class BookWorkspace:
                                     "filename": ep.name,
                                     "size_kb": size_kb,
                                     "history": [history_entry],
+                                    "source_version_id": translated_doc.source_version_id
+                                    if translated_doc
+                                    else "",
                                 }
+
+        for lang, translated_doc in translated_docs.items():
+            editions.setdefault(lang, {"ready": False, "filename": "", "size_kb": 0})
+            source_version_id = translated_doc.source_version_id
+            if (
+                not source_version_id
+                and source_fingerprint
+                and translated_doc.source_fingerprint == source_fingerprint
+            ):
+                source_version_id = f"ocr-{source_fingerprint[:16]}"
+            if not source_version_id:
+                history = editions[lang].get("history") or []
+                if history:
+                    latest_history = max(
+                        history,
+                        key=lambda entry: _history_timestamp(entry.get("updated_at")),
+                    )
+                    source_version_id = str(latest_history.get("source_version_id") or "")
+            editions[lang]["source_version_id"] = source_version_id
 
         for lang_k in editions:
             if lang_k in editions and editions[lang_k].get("history"):

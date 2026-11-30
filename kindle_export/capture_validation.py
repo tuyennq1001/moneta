@@ -4,6 +4,7 @@ import json
 import re
 import threading
 import unicodedata
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -54,12 +55,11 @@ def _matches_heading(label: str, heading: str) -> bool:
     actual_no_prefix = _CHAPTER_LABEL_RE.sub("", heading, count=1)
     expected = _norm(expected_no_prefix)
     actual = _norm(actual_no_prefix)
-    return bool(
-        expected
-        and actual
-        and (expected == actual or expected in actual or actual in expected)
-        and min(len(expected), len(actual)) / max(len(expected), len(actual)) >= 0.45
-    )
+    if not expected or not actual:
+        return False
+    if expected == actual or expected in actual or actual in expected:
+        return min(len(expected), len(actual)) / max(len(expected), len(actual)) >= 0.45
+    return SequenceMatcher(None, expected, actual, autojunk=False).ratio() >= 0.9
 
 
 def validate_capture_coverage(

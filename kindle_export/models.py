@@ -63,6 +63,9 @@ class MergedDocument(BaseModel):
     detected_language: str = "ja"
     cover_rel_path: str = ""
     content_fingerprint: str = ""
+    source_version_id: str = ""
+    source_label: str = ""
+    source_format: Literal["ocr", "markdown", "epub"] = "ocr"
     total_pages: int = 0
     merged_sentence_count: int = 0
     blocks: list[DocumentBlock] = Field(default_factory=list)
@@ -80,7 +83,10 @@ class TranslatedDocument(BaseModel):
     created_at: str = Field(default_factory=utc_now_iso)
     cover_rel_path: str = ""
     source_fingerprint: str = ""
+    source_version_id: str = ""
+    source_format: Literal["ocr", "markdown", "epub"] = "ocr"
     glossary: list[dict[str, str]] = Field(default_factory=list)
+    quality_scan: dict[str, Any] = Field(default_factory=dict)
     blocks: list[DocumentBlock] = Field(default_factory=list)
 
 

@@ -154,7 +154,8 @@ body {
 /* Main Panel */
 .main-panel {
   padding: 24px 30px;
-  max-width: 1060px;
+  width: 100%;
+  max-width: none;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -490,7 +491,7 @@ body {
   flex-wrap: wrap;
 }
 .matrix-header h3 { margin: 0 0 2px; font-size: 16px; }
-.matrix-tools { display: flex; align-items: center; gap: 12px; }
+.matrix-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .select-sm { padding: 5px 9px !important; font-size: 12.5px !important; width: auto !important; }
 .send-kindle-link { font-size: 12.5px; font-weight: 600; color: var(--primary); text-decoration: none; }
 .send-kindle-link:hover { text-decoration: underline; }
@@ -500,6 +501,53 @@ body {
   border-radius: 10px;
   overflow: hidden;
 }
+.editions-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.editions-table {
+  width: 100%;
+  min-width: 0;
+  table-layout: fixed;
+  border-collapse: collapse;
+  background: #fff;
+}
+.editions-table th:nth-child(1), .editions-table td:nth-child(1) { width: 17%; }
+.editions-table th:nth-child(2), .editions-table td:nth-child(2) { width: 28%; }
+.editions-table th:nth-child(3), .editions-table td:nth-child(3) { width: 23%; }
+.editions-table th:nth-child(4), .editions-table td:nth-child(4) { width: 32%; }
+.editions-table th {
+  padding: 12px 14px;
+  color: #475569;
+  background: #f8fafc;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 700;
+  text-align: left;
+}
+.editions-table td {
+  padding: 13px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+.editions-table tbody tr:last-child td { border-bottom: none; }
+.editions-table .edition-language { font-weight: 700; overflow-wrap: anywhere; }
+.editions-table .edition-source { min-width: 0; }
+.editions-table .edition-status { color: var(--muted); overflow-wrap: anywhere; }
+.editions-table .edition-action-cell { min-width: 0; }
+.edition-source-select { width: 100%; min-width: 0; max-width: 100%; padding: 6px 6px; }
+.edition-source-warning { margin-top: 5px; color: #b45309; font-size: 12px; }
+.edition-action-list { display: flex; justify-content: flex-start; align-items: center; gap: 6px; flex-wrap: wrap; }
+.edition-action-list .btn { white-space: normal; text-align: center; }
+.edition-more-menu { position: relative; }
+.edition-more-menu summary { list-style: none; cursor: pointer; color: var(--primary); font-size: 20px; line-height: 1; padding: 4px 8px; }
+.edition-more-menu summary::-webkit-details-marker { display: none; }
+.edition-more-menu[open] .edition-more-content { position: static; display: grid; gap: 8px; min-width: 190px; margin-top: 4px; padding: 10px; background: #fff; border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px #0f172a1f; }
+.edition-more-content .translation-advanced-toggle { width: 100%; }
+.edition-table-panel-row td { padding: 0; background: #f8fafc; }
+.edition-table-panel-row .translation-panel { border-bottom: 1px solid var(--border); }
 .edition-row {
   display: flex;
   justify-content: space-between;
@@ -545,9 +593,9 @@ body {
 .translation-panel-footer { justify-content: flex-end; }
 
 @media (max-width: 760px) {
-  .matrix-tools { flex-wrap: wrap; justify-content: flex-start; }
-  .edition-row { align-items: flex-start; flex-direction: column; }
-  .edition-actions { width: 100%; justify-content: flex-start; }
+  .matrix-tools { justify-content: flex-start; }
+  .editions-table { min-width: 870px; }
+  .edition-action-list { justify-content: flex-start; }
   .translation-panel-fields { grid-template-columns: 1fr; }
   .translation-panel-fields > .translation-advanced-check { margin-top: 0; }
   .translation-panel-head, .translation-panel-footer { align-items: flex-start; flex-direction: column; }
@@ -664,6 +712,13 @@ body {
   font-size: 12.5px;
   font-weight: 500;
 }
+.reader-audit-status {
+  padding: 8px 14px;
+  color: #334155;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.reader-audit-status[hidden] { display: none; }
 
 .reader-text-shell {
   display: grid;

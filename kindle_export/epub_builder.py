@@ -105,6 +105,26 @@ def escape_xhtml(text: str) -> str:
     return html.escape(cleaned, quote=True)
 
 
+def render_markdown_inline(text: str) -> str:
+    link_pattern = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+
+    def render_link(match: re.Match[str]) -> str:
+        label, destination = match.group(1), match.group(2).strip()
+        if not destination.lower().startswith(("https://", "http://", "mailto:")):
+            return match.group(0)
+        return f'<a href="{destination}">{label}</a>'
+
+    rendered = escape_xhtml(text)
+    rendered = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", rendered)
+    rendered = re.sub(r"__(.+?)__", r"<strong>\1</strong>", rendered)
+    rendered = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", rendered)
+    rendered = re.sub(r"(?<!_)_([^_\n]+)_(?!_)", r"<em>\1</em>", rendered)
+    rendered = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", rendered)
+    rendered = re.sub(r"~~(.+?)~~", r"<del>\1</del>", rendered)
+    rendered = link_pattern.sub(render_link, rendered)
+    return rendered
+
+
 def _validate_epub_package(
     path: Path, has_cover: bool, expected_title: str, expected_author: str
 ) -> None:
@@ -269,6 +289,7 @@ def build_epub_file(
                 "Chưa xác định được tác giả. Hãy kiểm tra hoặc sửa metadata trước khi xuất EPUB."
             )
 
+    toc_source_blocks: list[DocumentBlock] | None = None
     if mode == "translated":
         tr_path = translated_doc_override or workspace.translated_doc_path(target_lang)
         if not tr_path.exists():
@@ -279,7 +300,20 @@ def build_epub_file(
             json.loads(tr_path.read_text(encoding="utf-8"))
         )
         source_fingerprint = tr_doc.source_fingerprint
-        if workspace.merged_path.is_file():
+        source_version_id = tr_doc.source_version_id
+        if source_version_id:
+            try:
+                source_doc = workspace.load_source_version(source_version_id)
+            except (FileNotFoundError, ValueError) as exc:
+                raise RuntimeError(
+                    "Không còn tìm thấy phiên bản nguồn đã dùng cho bản dịch. Hãy chọn nguồn khác và dịch lại."
+                ) from exc
+            current_source_fingerprint = document_fingerprint(source_doc.blocks)
+            if tr_doc.source_fingerprint != current_source_fingerprint:
+                raise RuntimeError("Nội dung phiên bản nguồn đã thay đổi. Hãy dịch lại từ nguồn đã chọn.")
+            source_fingerprint = current_source_fingerprint
+            toc_source_blocks = source_doc.blocks
+        elif workspace.merged_path.is_file():
             source_doc = MergedDocument.model_validate(
                 json.loads(workspace.merged_path.read_text(encoding="utf-8"))
             )
@@ -300,9 +334,11 @@ def build_epub_file(
                     "Bản dịch không khớp với dữ liệu OCR hiện tại. Hãy dịch lại trước khi xuất EPUB."
                 )
             source_fingerprint = current_source_fingerprint
+            toc_source_blocks = source_doc.blocks
         blocks = tr_doc.blocks
         lang_code = sanitize_bcp47(tr_doc.target_language or target_lang)
         cover_rel = tr_doc.cover_rel_path
+        source_format = tr_doc.source_format
         suffix_tag = lang_code
     else:
         if not workspace.merged_path.exists():
@@ -320,6 +356,8 @@ def build_epub_file(
             )
         lang_code = sanitize_bcp47(m_doc.detected_language)
         cover_rel = m_doc.cover_rel_path
+        source_format = m_doc.source_format
+        source_version_id = m_doc.source_version_id or f"ocr-{source_fingerprint[:16]}"
         suffix_tag = f"original-{lang_code}"
 
     if not blocks:
@@ -380,7 +418,9 @@ def build_epub_file(
         pub_title=toc_ctx["pub_title"],
         book_author=book_author,
         publisher_toc=toc_ctx["publisher_toc"],
-        source_blocks=toc_ctx["source_blocks"] if mode == "translated" else None,
+        source_blocks=(toc_source_blocks or toc_ctx["source_blocks"])
+        if mode == "translated"
+        else None,
     )
 
     chapter_items: list[epub.EpubHtml] = []
@@ -405,12 +445,14 @@ def build_epub_file(
         for blk in ch_blocks:
             if blk.type == "heading":
                 tag = f"h{blk.level if blk.level in (1, 2, 3) else 2}"
+                text_html = render_markdown_inline(blk.text) if source_format == "markdown" else escape_xhtml(blk.text)
                 html_parts.append(
-                    f'<{tag} lang="{lang_code}" xml:lang="{lang_code}">{escape_xhtml(blk.text)}</{tag}>'
+                    f'<{tag} lang="{lang_code}" xml:lang="{lang_code}">{text_html}</{tag}>'
                 )
             elif blk.type == "paragraph":
+                text_html = render_markdown_inline(blk.text) if source_format == "markdown" else escape_xhtml(blk.text)
                 html_parts.append(
-                    f'<p class="prose" lang="{lang_code}" xml:lang="{lang_code}">{escape_xhtml(blk.text)}</p>'
+                    f'<p class="prose" lang="{lang_code}" xml:lang="{lang_code}">{text_html}</p>'
                 )
             elif blk.type == "illustration" and blk.image_rel_path in added_images:
                 img_href = escape_xhtml(added_images[blk.image_rel_path])
@@ -425,14 +467,15 @@ def build_epub_file(
                 )
             elif blk.type == "table" and blk.table_rows:
                 if blk.text.strip():
+                    caption_html = render_markdown_inline(blk.text) if source_format == "markdown" else escape_xhtml(blk.text)
                     html_parts.append(
-                        f'<p class="table-caption" lang="{lang_code}" xml:lang="{lang_code}">{escape_xhtml(blk.text)}</p>'
+                        f'<p class="table-caption" lang="{lang_code}" xml:lang="{lang_code}">{caption_html}</p>'
                     )
                 rows_html: list[str] = ['<table class="book-table">']
                 for r_i, row in enumerate(blk.table_rows):
                     cell_tag = "th" if r_i == 0 and len(blk.table_rows) > 1 else "td"
                     cells = "".join(
-                        f'<{cell_tag} lang="{lang_code}" xml:lang="{lang_code}">{escape_xhtml(cell)}</{cell_tag}>'
+                        f'<{cell_tag} lang="{lang_code}" xml:lang="{lang_code}">{render_markdown_inline(cell) if source_format == "markdown" else escape_xhtml(cell)}</{cell_tag}>'
                         for cell in row
                     )
                     rows_html.append(f"<tr>{cells}</tr>")
@@ -486,6 +529,7 @@ def build_epub_file(
             output_path.with_suffix(".json"),
             {
                 "source_fingerprint": source_fingerprint,
+                "source_version_id": source_version_id,
                 "cover_fingerprint": cover_fingerprint,
                 "edition_fingerprint": document_fingerprint(blocks),
                 "title": book_title,

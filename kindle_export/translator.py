@@ -232,6 +232,7 @@ def _build_translation_prompt(
     rolling_context: list[tuple[str, str]],
     glossary: list[dict[str, str]] | None = None,
     translation_style: str = "natural",
+    preserve_markdown: bool = False,
 ) -> str:
     context_section = ""
     if glossary:
@@ -274,10 +275,281 @@ STRICT RULES:
 2. Keep character pronouns, tone, register, and proper-noun transcriptions strictly consistent with the previous context.
 3. For `table` blocks: translate every cell in `table_rows` preserving exact row/column counts, and translate `text` if non-empty. For non-table blocks, keep `table_rows` as `[]`.
 4. Output ONLY the target language ({target_lang_label}) in `text` and `table_rows` (this is a single-language translated edition, NOT bilingual).
+{"5. Preserve Markdown emphasis, inline code, links, and link destinations from the source." if preserve_markdown else ""}
 {context_section}
 INPUT BLOCKS JSON:
 {json.dumps(payload_items, ensure_ascii=False)}
 """
+
+
+_JAPANESE_RUN_RE = re.compile(r"[ぁ-ゖァ-ヺ一-龯々〆ヵヶ]{2,}")
+
+
+def _contains_japanese_text(value: str) -> bool:
+    return bool(_JAPANESE_RUN_RE.search(value or ""))
+
+
+def _japanese_audit_batches(
+    records: list[dict[str, Any]], max_items: int = 12, max_chars: int = 10000
+) -> list[list[dict[str, Any]]]:
+    batches: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    char_count = 0
+    for record in records:
+        size = len(json.dumps(record, ensure_ascii=False))
+        if current and (len(current) >= max_items or char_count + size > max_chars):
+            batches.append(current)
+            current = []
+            char_count = 0
+        current.append(record)
+        char_count += size
+    if current:
+        batches.append(current)
+    return batches
+
+
+def audit_and_repair_japanese_residuals(
+    *,
+    source_blocks: list[DocumentBlock],
+    translated_blocks: list[DocumentBlock],
+    adapter: Any,
+    model: str,
+    target_lang_label: str,
+    book_title: str,
+    translation_style: str = "natural",
+    glossary: list[dict[str, str]] | None = None,
+    preserve_markdown: bool = False,
+    stop_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> tuple[list[DocumentBlock], dict[str, Any]]:
+    """Find likely Japanese remnants, let AI classify intent, and repair confirmed misses."""
+    source_by_id = {block.id: block for block in source_blocks}
+    translated_by_id = {block.id: block for block in translated_blocks}
+    ordered_ids = [block.id for block in translated_blocks]
+    candidates: list[dict[str, Any]] = []
+
+    for index, translated in enumerate(translated_blocks):
+        source = source_by_id.get(translated.id)
+        if not source:
+            continue
+        contains_residual = _contains_japanese_text(translated.text) or any(
+            _contains_japanese_text(cell)
+            for row in translated.table_rows
+            for cell in row
+        )
+        if not contains_residual:
+            continue
+
+        def _context_at(offset: int) -> dict[str, str]:
+            if offset < 0 or offset >= len(ordered_ids):
+                return {}
+            neighbor_id = ordered_ids[offset]
+            neighbor_source = source_by_id.get(neighbor_id)
+            neighbor_translation = translated_by_id.get(neighbor_id)
+            if not neighbor_source or not neighbor_translation:
+                return {}
+            return {
+                "source": (neighbor_source.text or "")[:350],
+                "translation": (neighbor_translation.text or "")[:350],
+            }
+
+        candidates.append(
+            {
+                "id": translated.id,
+                "type": translated.type,
+                "source": source.text,
+                "source_table_rows": source.table_rows,
+                "translation": translated.text,
+                "translation_table_rows": translated.table_rows,
+                "previous_context": _context_at(index - 1),
+                "next_context": _context_at(index + 1),
+            }
+        )
+
+    if not candidates:
+        return translated_blocks, {
+            "status": "completed",
+            "scanned_blocks": len(translated_blocks),
+            "candidate_blocks": 0,
+            "repaired_blocks": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+        }
+
+    total_input_tokens = 0
+    total_output_tokens = 0
+    classifier_prompt = f"""You are auditing the {target_lang_label} translation of the Japanese book {book_title!r} for accidental untranslated Japanese.
+For each candidate, compare the original source and current translation, using nearby context when needed.
+Mark REPAIR only when ordinary source content was accidentally left in Japanese or a Japanese phrase was mixed into translated prose.
+Mark KEEP for names, established romanizations, quotations intentionally teaching/discussing Japanese, culturally meaningful terms, sound effects, and any deliberate Japanese text. Do not treat Japanese characters alone as an error.
+Return every candidate id exactly once. In each output item's `text`, return only REPAIR or KEEP; `table_rows` must be [].
+
+CANDIDATES:
+"""
+    repair_prompt_prefix = f"""You are repairing confirmed omissions in the {target_lang_label} translation of the Japanese book {book_title!r}.
+Only these blocks were classified as having accidental Japanese left untranslated. Translate from the original source and use the existing translation and nearby context to preserve the already-correct wording. Make the smallest necessary changes; do not rewrite unrelated sentences.
+Keep personal/place names, approved glossary forms, deliberate Japanese quotations/examples, and meaningful sound effects as they are. Preserve paragraph meaning and table row/column counts. Follow this style: {TRANSLATION_STYLES.get(translation_style, TRANSLATION_STYLES['natural'])}.
+{TRANSLATION_STYLE_INSTRUCTIONS.get(translation_style, TRANSLATION_STYLE_INSTRUCTIONS['natural'])}
+{"Preserve Markdown emphasis, inline code, links, and link destinations from the existing translation." if preserve_markdown else ""}
+"""
+    glossary_entries = glossary or []
+    if glossary_entries:
+        glossary_lines = "\n".join(
+            f"- {entry['source']} => {entry['target']}"
+            for entry in glossary_entries
+            if entry.get("source") and entry.get("target")
+        )
+        repair_prompt_prefix += f"\nMANDATORY GLOSSARY (use exact target forms):\n{glossary_lines}\n"
+
+    repair_ids: set[str] = set()
+    batches = _japanese_audit_batches(candidates)
+    for batch_index, batch in enumerate(batches, start=1):
+        if stop_event and stop_event.is_set():
+            raise RuntimeError("Đã dừng rà soát theo yêu cầu.")
+        prompt = (
+            classifier_prompt
+            + json.dumps(batch, ensure_ascii=False)
+            + '\n\nReturn the requested structured format now.'
+        )
+        items, in_tok, out_tok = adapter.translate_batch(prompt, model=model)
+        total_input_tokens += in_tok
+        total_output_tokens += out_tok
+        decisions = {str(item.get("id", "")): str(item.get("text", "")).strip().upper() for item in items}
+        missing = [record for record in batch if record["id"] not in decisions]
+        if missing:
+            retry_prompt = (
+                classifier_prompt
+                + json.dumps(missing, ensure_ascii=False)
+                + '\n\nReturn every requested id. Return only REPAIR or KEEP.'
+            )
+            retry_items, in_tok, out_tok = adapter.translate_batch(retry_prompt, model=model)
+            total_input_tokens += in_tok
+            total_output_tokens += out_tok
+            decisions.update(
+                {
+                    str(item.get("id", "")): str(item.get("text", "")).strip().upper()
+                    for item in retry_items
+                }
+            )
+        if any(record["id"] not in decisions for record in batch):
+            raise AIError("AI audit không trả đủ ID đoạn để phân loại an toàn.")
+        repair_ids.update(
+            record["id"]
+            for record in batch
+            if decisions.get(record["id"], "") == "REPAIR"
+        )
+        if progress_cb:
+            progress_cb(
+                {
+                    "phase": "quality_scan",
+                    "message": f"Đang rà chữ Nhật còn sót: {batch_index}/{len(batches)} nhóm",
+                    "done": batch_index,
+                    "total": len(batches),
+                    "input_tokens": total_input_tokens,
+                    "output_tokens": total_output_tokens,
+                }
+            )
+
+    if not repair_ids:
+        return translated_blocks, {
+            "status": "completed",
+            "scanned_blocks": len(translated_blocks),
+            "candidate_blocks": len(candidates),
+            "repaired_blocks": 0,
+            "input_tokens": total_input_tokens,
+            "output_tokens": total_output_tokens,
+        }
+
+    records_by_id = {record["id"]: record for record in candidates}
+    repair_records = [records_by_id[block_id] for block_id in repair_ids]
+    repaired_map: dict[str, dict[str, Any]] = {}
+    repair_batches = _japanese_audit_batches(repair_records, max_items=8, max_chars=9000)
+    for batch_index, batch in enumerate(repair_batches, start=1):
+        if stop_event and stop_event.is_set():
+            raise RuntimeError("Đã dừng rà soát theo yêu cầu.")
+        prompt = (
+            repair_prompt_prefix
+            + "\nINPUT BLOCKS JSON (return the standard items with id, text, table_rows):\n"
+            + json.dumps(batch, ensure_ascii=False)
+            + "\n\nReturn every id exactly once and only the repaired target-language content."
+        )
+        items, in_tok, out_tok = adapter.translate_batch(prompt, model=model)
+        total_input_tokens += in_tok
+        total_output_tokens += out_tok
+        expected_ids = {record["id"] for record in batch}
+        repaired_map.update(
+            {
+                str(item.get("id", "")): item
+                for item in items
+                if item.get("id") and str(item.get("id")) in expected_ids
+            }
+        )
+        missing = [record for record in batch if record["id"] not in repaired_map]
+        if missing:
+            retry_prompt = (
+                repair_prompt_prefix
+                + "\nReturn the following omitted IDs exactly once:\n"
+                + json.dumps(missing, ensure_ascii=False)
+            )
+            retry_items, in_tok, out_tok = adapter.translate_batch(retry_prompt, model=model)
+            total_input_tokens += in_tok
+            total_output_tokens += out_tok
+            repaired_map.update(
+                {
+                    str(item.get("id", "")): item
+                    for item in retry_items
+                    if item.get("id") and str(item.get("id")) in expected_ids
+                }
+            )
+        if any(record["id"] not in repaired_map for record in batch):
+            raise AIError("AI sửa thiếu ID đoạn; bản dịch hiện tại được giữ nguyên.")
+        if progress_cb:
+            progress_cb(
+                {
+                    "phase": "quality_repair",
+                    "message": f"Đang dịch lại đoạn lỗi: {batch_index}/{len(repair_batches)} nhóm",
+                    "done": batch_index,
+                    "total": len(repair_batches),
+                    "input_tokens": total_input_tokens,
+                    "output_tokens": total_output_tokens,
+                }
+            )
+
+    result: list[DocumentBlock] = []
+    changed_ids: set[str] = set()
+    for block in translated_blocks:
+        item = repaired_map.get(block.id)
+        if not item:
+            result.append(block)
+            continue
+        returned_text = str(item.get("text", "") or "").strip()
+        if block.text and not returned_text:
+            raise AIError(f"AI trả về đoạn rỗng ở {block.id}; bản dịch hiện tại được giữ nguyên.")
+        new_text = returned_text or block.text
+        new_rows = item.get("table_rows") or []
+        if block.type == "table" and new_rows:
+            old_shape = [len(row) for row in block.table_rows]
+            new_shape = [len(row) for row in new_rows]
+            if new_shape != old_shape:
+                raise AIError(f"AI làm đổi cấu trúc bảng ở đoạn {block.id}; bản dịch hiện tại được giữ nguyên.")
+        elif block.type == "table" and block.table_rows:
+            raise AIError(f"AI bỏ thiếu ô bảng ở đoạn {block.id}; bản dịch hiện tại được giữ nguyên.")
+        else:
+            new_rows = block.table_rows
+        updated = block.model_copy(update={"text": new_text, "table_rows": new_rows})
+        if updated.text != block.text or updated.table_rows != block.table_rows:
+            changed_ids.add(block.id)
+        result.append(updated)
+
+    return result, {
+        "status": "completed",
+        "scanned_blocks": len(translated_blocks),
+        "candidate_blocks": len(candidates),
+        "repair_candidates": len(repair_ids),
+        "repaired_blocks": len(changed_ids),
+        "input_tokens": total_input_tokens,
+        "output_tokens": total_output_tokens,
+    }
 
 
 def _batch_cache_key(
@@ -302,6 +574,21 @@ def _batch_cache_key(
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _latest_original_epub_source(workspace: BookWorkspace) -> MergedDocument | None:
+    try:
+        sources = [
+            source
+            for source in workspace.list_source_versions()
+            if source.get("source_format") == "epub" and source.get("is_complete")
+        ]
+        if not sources:
+            return None
+        selected = next((source for source in sources if source.get("is_current")), sources[0])
+        return workspace.load_source_version(str(selected["source_version_id"]))
+    except (OSError, ValueError, KeyError):
+        return None
+
+
 def run_translation_preview(
     workspace: BookWorkspace,
     settings: AppSettings,
@@ -309,11 +596,13 @@ def run_translation_preview(
     provider_override: str | None = None,
     model_override: str | None = None,
     translation_style: str = "natural",
+    source_document: MergedDocument | None = None,
 ) -> dict[str, Any]:
-    if not workspace.merged_path.exists():
+    source_document = source_document or _latest_original_epub_source(workspace)
+    if source_document is None and not workspace.merged_path.exists():
         raise RuntimeError("Chưa có dữ liệu OCR đã ghép. Hãy hoàn tất Bản gốc trước.")
 
-    merged = MergedDocument.model_validate(
+    merged = source_document or MergedDocument.model_validate(
         json.loads(workspace.merged_path.read_text(encoding="utf-8"))
     )
     meta = workspace.load_metadata()
@@ -359,6 +648,7 @@ def run_translation_preview(
         book_title=meta.title,
         rolling_context=[],
         translation_style=resolved_style,
+        preserve_markdown=merged.source_format == "markdown",
     )
     translated_items, _, _ = adapter.translate_batch(prompt, model=model_name)
     by_id = {str(item.get("id", "")): item for item in translated_items}
@@ -405,11 +695,13 @@ def run_translation_pipeline(
     force: bool = False,
     stop_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
+    source_document: MergedDocument | None = None,
 ) -> TranslatedDocument:
-    if not workspace.merged_path.exists():
+    source_document = source_document or _latest_original_epub_source(workspace)
+    if source_document is None and not workspace.merged_path.exists():
         raise RuntimeError("Chưa có dữ liệu OCR đã ghép câu (merged.json). Hãy chạy bước OCR trước.")
 
-    merged = MergedDocument.model_validate(
+    merged = source_document or MergedDocument.model_validate(
         json.loads(workspace.merged_path.read_text(encoding="utf-8"))
     )
     meta = workspace.load_metadata()
@@ -436,6 +728,10 @@ def run_translation_pipeline(
     )
 
     cache_dir = workspace.translation_cache_dir(target_code)
+    if merged.source_format in {"markdown", "epub"}:
+        source_fingerprint = document_fingerprint(merged.blocks)
+        cache_dir = cache_dir / "sources" / source_fingerprint[:16]
+        cache_dir.mkdir(parents=True, exist_ok=True)
     glossary_path = cache_dir / "glossary.json"
     glossary: list[dict[str, str]] = []
     if not force and glossary_path.exists():
@@ -480,6 +776,9 @@ def run_translation_pipeline(
             translation_style=translation_style,
             resolved_translation_style=resolved_style,
             source_fingerprint=merged.content_fingerprint or document_fingerprint(merged.blocks),
+            source_version_id=merged.source_version_id,
+            source_format=merged.source_format,
+            quality_scan={"status": "not_applicable", "reason": "no_text_blocks"},
             blocks=merged.blocks,
         )
         output_path = (
@@ -545,6 +844,7 @@ def run_translation_pipeline(
                     rolling_context=rolling_ctx,
                     glossary=_glossary_for_batch(glossary, batch),
                     translation_style=resolved_style,
+                    preserve_markdown=merged.source_format == "markdown",
                 )
                 items, in_tok, out_tok = adapter.translate_batch(prompt, model=model_name)
                 by_id = {str(it.get("id", "")): it for it in items}
@@ -611,6 +911,41 @@ def run_translation_pipeline(
     if glossary:
         normalize_name_variants(final_blocks, glossary)
 
+    quality_scan: dict[str, Any] = {"status": "not_applicable"}
+    if merged.detected_language.lower().startswith("ja"):
+        try:
+            def _quality_progress(event: dict[str, Any]) -> None:
+                if progress_cb:
+                    update = dict(event)
+                    update["input_tokens"] = total_in_tokens + int(update.get("input_tokens", 0))
+                    update["output_tokens"] = total_out_tokens + int(update.get("output_tokens", 0))
+                    progress_cb(update)
+
+            final_blocks, quality_scan = audit_and_repair_japanese_residuals(
+                source_blocks=merged.blocks,
+                translated_blocks=final_blocks,
+                adapter=adapter,
+                model=model_name,
+                target_lang_label=target_label,
+                book_title=meta.title,
+                translation_style=resolved_style,
+                glossary=glossary,
+                preserve_markdown=merged.source_format == "markdown",
+                stop_event=stop_event,
+                progress_cb=_quality_progress if progress_cb else None,
+            )
+        except Exception as exc:
+            if stop_event and stop_event.is_set():
+                raise
+            quality_scan = {"status": "failed", "error": str(exc)}
+            if progress_cb:
+                progress_cb(
+                    {
+                        "phase": "quality_scan",
+                        "message": f"Không hoàn tất được bước rà chữ Nhật; bản dịch vẫn được giữ nguyên: {exc}",
+                    }
+                )
+
     out_doc = TranslatedDocument(
         book_id=workspace.book_id,
         source_language=merged.detected_language,
@@ -622,7 +957,10 @@ def run_translation_pipeline(
         resolved_translation_style=resolved_style,
         cover_rel_path=merged.cover_rel_path,
         source_fingerprint=merged.content_fingerprint or document_fingerprint(merged.blocks),
+        source_version_id=merged.source_version_id,
+        source_format=merged.source_format,
         glossary=glossary,
+        quality_scan=quality_scan,
         blocks=final_blocks,
     )
     output_path = (

@@ -306,6 +306,7 @@
           </div>
           <div class="banner-actions">
             <button id="resumeCaptureBtn" type="button" class="btn btn-primary btn-sm">▶ Lấy nốt các trang còn lại</button>
+            <button id="forceCreateEpubBtn" type="button" class="btn btn-secondary btn-sm" style="display:none;">Tạo EPUB dù còn cảnh báo</button>
             <button id="partialViewImagesBtn" type="button" class="btn btn-secondary btn-sm">👁 Xem trang hiện có</button>
           </div>
         </section>
@@ -315,7 +316,7 @@
           <div class="matrix-header">
             <div>
               <h3>Các phiên bản sách (.EPUB)</h3>
-              <p class="muted-text">Hoàn tất Bản gốc trước, sau đó có thể dịch sang các ngôn ngữ phù hợp với sách.</p>
+              <p class="muted-text">Mỗi bản dịch dùng nội dung trích từ EPUB Bản gốc đã chọn; khi có nhiều bản, bạn có thể chọn riêng cho từng ngôn ngữ.</p>
             </div>
             <div class="matrix-tools">
               <select id="detailProviderSelect" class="select-sm">
@@ -328,7 +329,7 @@
             </div>
           </div>
 
-          <div id="editionsMatrix" class="editions-matrix"></div>
+          <div id="editionsMatrix" class="editions-table-scroll"></div>
         </section>
 
         <!-- Optional Manual Capture / Upload -->
@@ -399,6 +400,10 @@
           </div>
 
           <div class="reader-right">
+            <input id="readerFindText" type="search" placeholder="Tìm trong bản dịch" aria-label="Tìm nội dung cần thay thế" />
+            <input id="readerReplaceText" type="text" placeholder="Thay bằng" aria-label="Nội dung thay thế" />
+            <button id="readerReplaceAllBtn" type="button" class="btn btn-secondary btn-sm">Thay tất cả</button>
+            <button id="readerAuditRepairBtn" type="button" class="btn btn-secondary btn-sm" title="AI rà các đoạn còn chữ Nhật, giữ tên riêng và câu trích dẫn có chủ ý">🌐 Rà & sửa</button>
             <button id="readerLayoutBtn" type="button" class="btn btn-secondary btn-sm" title="Chuyển giữa đọc ngang (lật trang) và cuộn dọc">📖 Đọc ngang</button>
             <button id="readerSpreadBtn" type="button" class="btn btn-secondary btn-sm" title="Chuyển 1 trang hoặc 2 trang song song">1 trang</button>
             <button id="readerFontMinusBtn" type="button" class="btn btn-secondary btn-sm">A-</button>
@@ -408,6 +413,7 @@
           </div>
         </div>
 
+        <div id="readerAuditStatus" class="reader-audit-status" role="status" aria-live="polite" hidden></div>
         <div id="readerPartialNotice" class="reader-notice" style="display:none;"></div>
 
         <!-- Text Reader Shell -->

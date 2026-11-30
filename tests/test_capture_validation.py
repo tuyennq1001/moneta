@@ -60,6 +60,22 @@ def test_capture_validation_passes_when_chapter_headings_are_present() -> None:
     }
 
 
+def test_capture_validation_accepts_single_character_ocr_error_in_heading() -> None:
+    publisher = {
+        "toc": [{"label": "序章 子育て方針は「1人で生きる力をつける」"}]
+    }
+    merged = {
+        "blocks": [
+            _heading("子育て方針は「1人で生ききる力をつける」", 1)
+        ]
+    }
+
+    assert validate_capture_coverage(publisher, merged) == {
+        "status": "verified",
+        "missing_sections": [],
+    }
+
+
 def test_capture_validation_is_unknown_without_chapter_toc_entries() -> None:
     result = validate_capture_coverage(
         {"toc": [{"label": "はじめに"}]},

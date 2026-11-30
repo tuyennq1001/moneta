@@ -2,6 +2,7 @@ let books = [];
 let currentView = "new"; // "new" | "detail" | "reader"
 let currentBookId = null;
 let currentBookDetail = null;
+const sourceVersionSelections = new Map();
 let settingsData = null;
 let amazonStatus = null;
 let amazonStatusRevision = 0;
@@ -32,6 +33,9 @@ const LANG_META = {
   fr: { icon: "🇫🇷", label: "Tiếng Pháp" },
   de: { icon: "🇩🇪", label: "Tiếng Đức" }
 };
+const SOURCE_VERSION_DATE_FORMATTER = new Intl.DateTimeFormat("vi-VN", {
+  day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"
+});
 
 // Reader state
 let previewData = null;
@@ -569,6 +573,7 @@ function renderDetailView() {
   const showEmptyCapture = isAutopilot && b.capture_state === "empty" && !isRunning;
   const showCaptureHelp = showPartial || showEmptyCapture;
   $("partialBanner").style.display = showCaptureHelp ? "flex" : "none";
+  $("forceCreateEpubBtn").style.display = b.capture_state === "incomplete" && !isRunning ? "inline-flex" : "none";
   if (showCaptureHelp) {
     const session = amazonStatus?.browser_session;
     const sessionOwner = session?.active ? session.owner?.label : "";
@@ -678,6 +683,11 @@ function renderEditionsMatrix(b, isRunning) {
   $("detailProviderSelect").disabled = translationPanelBusy;
   const ed = b.editions || {};
   const hasPages = b.page_count > 0;
+  const sourceVersions = b.source_versions || [];
+  const originalSourceVersions = sourceVersions.filter(
+    (version) => version.source_format === "epub"
+  );
+  const usableSourceVersions = originalSourceVersions.filter((version) => version.is_complete);
   const prov = $("detailProviderSelect").value;
   const aiReady = isProviderReady(prov);
   const srcLang = b.source_lang || "";
@@ -686,10 +696,7 @@ function renderEditionsMatrix(b, isRunning) {
   const isPartialCapture = b.capture_state === "partial";
   const isUnsafeCapture = isAutopilot &&
     ["partial", "incomplete", "unverified"].includes(b.capture_state);
-  const originalReady = Boolean(ed.original?.ready);
-  const originalComplete = isAutopilot
-    ? b.capture_state === "complete" && originalReady
-    : originalReady;
+  const translationSourceReady = usableSourceVersions.length > 0;
   const ocrPending = isAutopilot && b.capture_complete &&
     Number(b.ocr_done_count || 0) < b.page_count;
 
@@ -798,28 +805,75 @@ function renderEditionsMatrix(b, isRunning) {
   }
   origActionsHtml += legacyOriginalHistoryHtml;
 
+  const currentSource = usableSourceVersions.find((version) => version.is_current) ||
+    usableSourceVersions[0];
+  const sourceSummary = currentSource
+    ? `${usableSourceVersions.length} EPUB Bản gốc sẵn sàng dịch`
+    : "Chưa có EPUB Bản gốc để dịch";
   rows.push(`
-    <div class="edition-row">
-      <div class="edition-info">
-        <span class="edition-title">${origTitle}</span>
-        ${origStateHtml}
-      </div>
-      <div class="edition-actions">${origActionsHtml}</div>
-    </div>
+    <tr>
+      <td class="edition-language">${origTitle}</td>
+      <td class="edition-source">${sourceSummary}</td>
+      <td class="edition-status">${origStateHtml}</td>
+      <td class="edition-action-cell"><div class="edition-action-list">${origActionsHtml}</div></td>
+    </tr>
   `);
 
-  // Translation rows (exclude detected source language)
-  const targetLangs = Object.keys(LANG_META).filter((code) => code !== srcLang);
+  // Keep every target visible because each row can use a different source version.
+  // The selected source may differ per target language, so don't hide the
+  // book's OCR language globally. Each row validates against its own source.
+  const targetLangs = Object.keys(LANG_META);
   for (const code of targetLangs) {
     const meta = LANG_META[code];
     const info = ed[code] || { ready: false, filename: "", size_kb: 0 };
+    const sourceSelectionKey = `${b.book_id}:${code}`;
+    const explicitSourceId = sourceVersionSelections.get(sourceSelectionKey) ||
+      (translationPanelState?.bookId === b.book_id && translationPanelState.targetLang === code
+        ? translationPanelState.sourceVersionId
+        : "");
+    const pinnedSource = usableSourceVersions.find(
+      (version) => version.source_version_id === info.source_version_id
+    );
+    const explicitSource = usableSourceVersions.find(
+      (version) => version.source_version_id === explicitSourceId
+    );
+    const defaultSource = explicitSource || pinnedSource || (!info.source_version_id
+      ? usableSourceVersions.find((version) => version.is_current) || usableSourceVersions[0]
+      : null);
+    const requiresSourceChoice = Boolean(info.source_version_id && !pinnedSource && !explicitSource);
+    const selectedSourceLanguage = String(defaultSource?.language || "").toLowerCase().split("-")[0];
+    const sourceMatchesTarget = Boolean(defaultSource && selectedSourceLanguage === code);
+    const canUseSelectedSource = translationSourceReady && Boolean(defaultSource) && !sourceMatchesTarget;
+    const sourceSelectHtml = `
+      <select class="edition-source-select" data-source-version="${code}" aria-label="Nguồn dùng để dịch ${meta.label}" ${isRunning || !usableSourceVersions.length ? "disabled" : ""}>
+        ${!defaultSource ? `<option value="" selected disabled>${requiresSourceChoice ? "Nguồn trước đây chưa lưu · chọn nguồn" : "Chọn nguồn dịch"}</option>` : ""}
+        ${usableSourceVersions.map((version) => {
+          const versionId = escapeHtml(version.source_version_id);
+          const languageCode = String(version.language || "").toLowerCase().split("-")[0];
+          const languageLabel = LANG_META[languageCode]?.label || version.language || "chưa rõ ngôn ngữ";
+          const artifactTime = Number(version.artifact_updated_at || 0);
+          const shortVersion = artifactTime
+            ? SOURCE_VERSION_DATE_FORMATTER.format(new Date(artifactTime * 1000))
+            : version.artifact_filename || version.label;
+          const versionLabel = version.is_current
+            ? `Mới nhất · ${shortVersion}`
+            : `Bản gốc · ${shortVersion} · ${String(version.source_version_id).slice(-4)}`;
+          const selected = version.source_version_id === defaultSource?.source_version_id ? "selected" : "";
+          return `<option value="${versionId}" title="${escapeHtml(version.artifact_filename || version.label)}" ${selected}>${escapeHtml(versionLabel)} · ${escapeHtml(languageLabel)}</option>`;
+        }).join("")}
+      </select>`;
     let stateHtml = "";
     let actionsHtml = "";
     const advancedOpen = translationPanelState?.bookId === b.book_id &&
       translationPanelState.targetLang === code;
     const advancedForce = Boolean(info.ready && !info.partial);
 
-    if (info.partial && !isRunning && originalComplete) {
+    if (
+      info.partial &&
+      !isRunning &&
+      translationSourceReady &&
+      defaultSource?.is_current
+    ) {
       const pd = info.partial;
       const prog = pd.total ? `${pd.done}/${pd.total} cụm` : `${pd.done} cụm`;
       const oldNote = info.ready ? " — đang có bản dịch cũ" : "";
@@ -830,31 +884,36 @@ function renderEditionsMatrix(b, isRunning) {
       actionsHtml = `
         <button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="${code}" title="Xem phần đã dịch xong">👁 Đọc thử</button>
         ${dlOld}
-        <button type="button" class="btn btn-primary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="0" data-legacy-resume="1" title="Dịch tiếp các cụm còn lại, giữ nguyên phần đã dịch." ${!aiReady ? "disabled" : ""}>▶ Tiếp tục dịch</button>
-        <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="1" title="Tạo phiên bản dịch mới từ đầu và giữ lại các bản cũ." ${!aiReady ? "disabled" : ""}>↻ Dịch lại</button>
+        <button type="button" class="btn btn-primary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="0" title="Tiếp tục từ các cụm đã lưu của EPUB Bản gốc đang chọn." ${!canUseSelectedSource || !aiReady ? "disabled" : ""}>▶ Tiếp tục dịch</button>
       `;
-    } else if (info.ready && isUnsafeCapture) {
+    } else if (info.ready && isUnsafeCapture && !translationSourceReady) {
       const dlUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(info.filename)}`;
       stateHtml = `<span class="edition-state partial">⚠️ EPUB đang có được tạo trước khi xác minh đủ sách</span>`;
       actionsHtml = `<a class="btn btn-secondary btn-sm" href="${dlUrl}" download>⬇️ Tải EPUB hiện có</a>`;
-    } else if (info.ready && (!isAutopilot || !isPartialCapture)) {
+    } else if (info.ready && (!isAutopilot || !isPartialCapture || translationSourceReady)) {
       const dlUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(info.filename)}`;
       stateHtml = `<span class="edition-state ready">✅ Đã xong (${info.size_kb} KB)</span>`;
       actionsHtml = `
         <button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="${code}">👁 Đọc thử</button>
         <a class="btn btn-primary btn-sm" href="${dlUrl}" download>⬇️ Lưu .EPUB</a>
-        <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="1" title="Tạo phiên bản dịch mới từ đầu và giữ lại các bản cũ." ${!originalComplete || isRunning || !aiReady ? "disabled" : ""}>↻ Dịch lại</button>
       `;
     } else {
-      if (isUnsafeCapture) {
-        stateHtml = `<span class="edition-state">Cần xác minh/lấy đủ Bản gốc trước</span>`;
-      } else if (!originalReady) {
-        stateHtml = `<span class="edition-state">Cần tạo xong Bản gốc trước</span>`;
+      if (info.partial) {
+        const progress = info.partial.total
+          ? `${info.partial.done}/${info.partial.total} cụm`
+          : `${info.partial.done} cụm`;
+        stateHtml = `<span class="edition-state partial">Có bản dịch dở (${progress}). Chọn EPUB Bản gốc tương ứng để tiếp tục.</span>`;
+      } else if (!translationSourceReady) {
+        stateHtml = `<span class="edition-state">Cần tạo EPUB Bản gốc trước khi dịch</span>`;
+      } else if (!defaultSource) {
+        stateHtml = `<span class="edition-state">${requiresSourceChoice ? "Nguồn của bản dịch cũ không còn trong danh sách" : "Chọn một nguồn hoàn chỉnh để dịch"}</span>`;
+      } else if (sourceMatchesTarget) {
+        stateHtml = `<span class="edition-state">Nguồn đang chọn là ${escapeHtml(meta.label.toLowerCase())}, không cần dịch</span>`;
       } else {
         stateHtml = `<span class="edition-state">Chưa dịch</span>`;
       }
       const btnClass = code === "vi" ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm";
-      const disabledAttr = !originalComplete || !hasPages || isRunning || !aiReady ? "disabled" : "";
+      const disabledAttr = !canUseSelectedSource || isRunning || !aiReady ? "disabled" : "";
       actionsHtml = `
         <button type="button" class="${btnClass} ed-build-btn" data-mode="translated" data-lang="${code}" data-force="0" ${disabledAttr}>✨ Dịch ${meta.label}</button>
       `;
@@ -870,13 +929,21 @@ function renderEditionsMatrix(b, isRunning) {
         ${actionsHtml}
       `;
     }
-    actionsHtml = `
-      <label class="translation-advanced-toggle" title="Mở cài đặt riêng cho ${meta.label}">
-        <input type="checkbox" data-translation-advanced="${code}" data-force="${advancedForce ? "1" : "0"}" ${advancedOpen ? "checked" : ""} ${translationPanelBusy ? "disabled" : ""} />
-        Dịch nâng cao
-      </label>
-      ${actionsHtml}
-    `;
+    const rerunAction = info.ready || info.partial
+      ? `<button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="1" ${!canUseSelectedSource || isRunning || !aiReady ? "disabled" : ""}>↻ Dịch lại từ đầu</button>`
+      : "";
+    const advancedAction = `
+      <button type="button" class="btn btn-secondary btn-sm" data-translation-advanced-btn="${code}" data-force="${advancedForce ? "1" : "0"}" ${translationPanelBusy || !canUseSelectedSource || isRunning ? "disabled" : ""}>
+        ${advancedOpen ? "Đóng nâng cao" : "⚙ Dịch nâng cao"}
+      </button>`;
+    const moreActions = rerunAction ? `
+      <details class="edition-more-menu">
+        <summary aria-label="Thao tác khác cho ${meta.label}" title="Thao tác khác">⋯</summary>
+        <div class="edition-more-content">
+          ${rerunAction}
+        </div>
+      </details>` : "";
+    actionsHtml = `${actionsHtml}${advancedAction}${moreActions}`;
     const historyHtml = historyEntries.length > (info.ready ? 1 : 0)
       ? `
         <details class="edition-history" data-history-key="translation-${code}">
@@ -887,7 +954,8 @@ function renderEditionsMatrix(b, isRunning) {
                 ? new Date(entry.updated_at * 1000).toLocaleString()
                 : new Date(entry.updated_at).toLocaleString();
               const styleLabel = LANG_META[entry.style]?.label || entry.style || "";
-              const details = [entry.model, styleLabel].filter(Boolean).join(" · ");
+              const sourceLabel = entry.source_version_label ? `Nguồn: ${entry.source_version_label}` : "";
+              const details = [entry.model, styleLabel, sourceLabel].filter(Boolean).join(" · ");
               const downloadUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(entry.filename)}`;
               return `
                 <div class="edition-history-item">
@@ -900,28 +968,48 @@ function renderEditionsMatrix(b, isRunning) {
         </details>
       `
       : "";
+    if (sourceMatchesTarget && info.ready) {
+      stateHtml += `<div class="edition-source-warning">Nguồn đang chọn cùng ngôn ngữ với đích; hãy chọn nguồn khác để dịch lại.</div>`;
+    } else if (requiresSourceChoice && info.ready) {
+      stateHtml += `<div class="edition-source-warning">Nguồn của bản dịch hiện tại không còn trong danh sách. Chọn nguồn để tạo bản dịch mới.</div>`;
+    }
     if (historyHtml) stateHtml += historyHtml;
 
     rows.push(`
-      <div class="edition-row">
-        <div class="edition-info">
-          <span class="edition-title">${meta.icon} ${meta.label}</span>
-          ${stateHtml}
-        </div>
-        <div class="edition-actions">${actionsHtml}</div>
-      </div>
+      <tr>
+        <td class="edition-language">${meta.icon} ${meta.label}</td>
+        <td class="edition-source">${sourceSelectHtml}</td>
+        <td class="edition-status">${stateHtml}</td>
+        <td class="edition-action-cell"><div class="edition-action-list">${actionsHtml}</div></td>
+      </tr>
     `);
     if (advancedOpen) {
-      rows.push(renderTranslationPanel(translationPanelState));
+      rows.push(`<tr class="edition-table-panel-row"><td colspan="4">${renderTranslationPanel(translationPanelState)}</td></tr>`);
     }
   }
 
   const editionsMatrix = $("editionsMatrix");
-  editionsMatrix.innerHTML = rows.join("");
+  editionsMatrix.innerHTML = `
+    <table class="editions-table">
+      <thead><tr><th scope="col">Phiên bản</th><th scope="col">Nguồn dịch</th><th scope="col">Trạng thái</th><th scope="col">Thao tác</th></tr></thead>
+      <tbody>${rows.join("")}</tbody>
+    </table>`;
+  editionsMatrix.scrollLeft = 0;
   editionsMatrix.querySelectorAll(".edition-history[data-history-key]").forEach((details) => {
     if (historyOpenState.has(details.dataset.historyKey)) {
       details.open = historyOpenState.get(details.dataset.historyKey);
     }
+  });
+  editionsMatrix.querySelectorAll("[data-source-version]").forEach((select) => {
+    select.addEventListener("change", () => {
+      sourceVersionSelections.set(`${b.book_id}:${select.dataset.sourceVersion}`, select.value);
+      if (translationPanelState?.targetLang === select.dataset.sourceVersion) {
+        translationPanelState.sourceVersionId = select.value;
+        invalidateTranslationPreview();
+        translationPanelState.status = "Đã đổi nguồn. Hãy tạo lại bản dịch thử trước khi dịch cả sách.";
+      }
+      renderEditionsMatrix(b, isRunning);
+    });
   });
 
   document.querySelectorAll(".ed-preview-btn").forEach((btn) => {
@@ -933,10 +1021,13 @@ function renderEditionsMatrix(b, isRunning) {
         triggerCaptureAndBuildOriginal(b, btn.dataset.resumeCapture === "1");
         return;
       }
-      if (btn.dataset.mode === "original" || btn.dataset.legacyResume === "1") {
+      if (btn.dataset.mode === "original") {
         triggerProcessEdition(btn.dataset.mode, btn.dataset.lang, false);
       } else {
-        triggerSimpleTranslation(btn.dataset.lang, btn.dataset.force === "1");
+        const sourceVersionId = editionsMatrix.querySelector(
+          `[data-source-version="${btn.dataset.lang}"]`
+        )?.value || null;
+        triggerSimpleTranslation(btn.dataset.lang, btn.dataset.force === "1", sourceVersionId);
       }
     });
   });
@@ -945,14 +1036,17 @@ function renderEditionsMatrix(b, isRunning) {
     button.addEventListener("click", resumeOcrFromSavedPages);
   });
 
-  document.querySelectorAll("[data-translation-advanced]").forEach((toggle) => {
-    toggle.addEventListener("change", () => {
-      const targetLang = toggle.dataset.translationAdvanced;
-      if (toggle.checked) {
-        openTranslationPanel(targetLang, toggle.dataset.force === "1");
-      } else if (translationPanelState?.targetLang === targetLang) {
+  editionsMatrix.querySelectorAll("[data-translation-advanced-btn]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const targetLang = button.dataset.translationAdvancedBtn;
+      if (translationPanelState?.bookId === b.book_id && translationPanelState.targetLang === targetLang) {
         closeTranslationPanel();
+        return;
       }
+      const sourceVersionId = editionsMatrix.querySelector(
+        `[data-source-version="${targetLang}"]`
+      )?.value || null;
+      openTranslationPanel(targetLang, button.dataset.force === "1", null, sourceVersionId);
     });
   });
 
@@ -1070,6 +1164,61 @@ async function loadPreviewData() {
   renderReader();
 }
 
+async function replaceAllInTranslation() {
+  if (!currentBookId || !previewData || previewData.active_mode === "original" || previewData.active_mode === "images") return;
+  const findText = $("readerFindText").value;
+  const replaceText = $("readerReplaceText").value;
+  if (!findText) return alert("Nhập nội dung cần tìm.");
+  if (!confirm(`Thay tất cả “${findText}” trong bản dịch ${previewData.active_mode}? Moneta sẽ tạo một phiên bản EPUB mới.`)) return;
+  const button = $("readerReplaceAllBtn");
+  button.disabled = true;
+  try {
+    await api(`/api/books/${encodeURIComponent(currentBookId)}/translations/${encodeURIComponent(previewData.active_mode)}/edit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target_lang: previewData.active_mode, find_text: findText, replace_text: replaceText })
+    });
+    await refreshCurrentBook();
+    await loadPreviewData();
+    alert("Đã thay nội dung và tạo EPUB mới.");
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function auditRepairTranslation() {
+  if (!currentBookId || !previewData || !LANG_META[previewData.active_mode]) return;
+  const button = $("readerAuditRepairBtn");
+  const status = $("readerAuditStatus");
+  button.disabled = true;
+  status.hidden = false;
+  status.textContent = "Đang rà các đoạn còn chữ Nhật...";
+  try {
+    const started = await api(
+      `/api/books/${encodeURIComponent(currentBookId)}/translations/${encodeURIComponent(previewData.active_mode)}/audit-repair`,
+      { method: "POST" }
+    );
+    const completed = await waitForJob(started.job.job_id, status);
+    const result = completed.result || {};
+    if (result.repaired_blocks > 0) {
+      await refreshCurrentBook();
+      await loadPreviewData();
+      status.hidden = false;
+      status.textContent = `Đã sửa ${result.repaired_blocks} đoạn và tạo EPUB mới: ${result.output_epub}.`;
+    } else {
+      status.hidden = false;
+      status.textContent = result.message || "Đã rà xong; không có lỗi dịch cần sửa.";
+    }
+  } catch (err) {
+    status.hidden = false;
+    status.textContent = `Rà soát chưa hoàn tất: ${err.message}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function renderReader() {
   if (!previewData) return;
   $("readerBookTitle").textContent = previewData.title || previewData.book_id;
@@ -1107,6 +1256,13 @@ function renderReader() {
     btn.classList.toggle("active", m === previewData.active_mode);
     btn.disabled = !avail.has(m);
   });
+  const auditBtn = $("readerAuditRepairBtn");
+  const canAuditJapaneseTranslation =
+    previewData.source_language === "ja" &&
+    previewData.active_mode !== "original" &&
+    previewData.active_mode !== "images";
+  auditBtn.style.display = canAuditJapaneseTranslation ? "inline-flex" : "none";
+  auditBtn.disabled = canAuditJapaneseTranslation && isRunning;
 
   // Download button if EPUB exists for this mode
   const dlBtn = $("readerDownloadBtn");
@@ -1707,6 +1863,33 @@ $("deleteBookBtn").addEventListener("click", async () => {
 $("openReaderBtn").addEventListener("click", () => openReader("auto"));
 $("livePreviewWhileRunningBtn").addEventListener("click", () => openReader("auto"));
 $("partialViewImagesBtn").addEventListener("click", () => openReader("images"));
+$("forceCreateEpubBtn").addEventListener("click", async () => {
+  if (!currentBookId || !currentBookDetail) return;
+  const missing = (currentBookDetail.capture_missing_sections || []).join("\n• ");
+  const message = [
+    "Moneta chưa đối chiếu được các mục này với tiêu đề OCR:",
+    missing ? `• ${missing}` : "• Chưa xác định được tiêu đề chương",
+    "",
+    "Tạo EPUB từ nội dung hiện có? EPUB sẽ giữ cảnh báo chưa xác minh mục lục."
+  ].join("\n");
+  if (!confirm(message)) return;
+  const button = $("forceCreateEpubBtn");
+  button.disabled = true;
+  try {
+    const job = await api(`/api/books/${encodeURIComponent(currentBookId)}/force-create-epub`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm_incomplete: true })
+    });
+    await waitForJob(job.job_id, $("partialDescription"));
+    await refreshCurrentBook();
+    alert("Đã tạo EPUB. Mục lục vẫn được đánh dấu chưa xác minh.");
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    button.disabled = false;
+  }
+});
 $("retryDetailLoadBtn").addEventListener("click", async () => {
   const button = $("retryDetailLoadBtn");
   button.disabled = true;
@@ -1728,7 +1911,8 @@ $("reviewTranslationPreviewBtn").addEventListener("click", async () => {
   await openTranslationPanel(
     currentBookDetail.latest_job.request?.target_lang || "vi",
     false,
-    { preview, translationId: job.result.translation_id }
+    { preview, translationId: job.result.translation_id },
+    currentBookDetail.latest_job.request?.source_version_id || null
   );
 });
 
@@ -1896,6 +2080,8 @@ document.querySelectorAll(".rmode-btn").forEach((btn) => {
   });
 });
 $("readerRefreshBtn").addEventListener("click", loadPreviewData);
+$("readerReplaceAllBtn").addEventListener("click", replaceAllInTranslation);
+$("readerAuditRepairBtn").addEventListener("click", auditRepairTranslation);
 $("readerLayoutBtn").addEventListener("click", () => {
   readerLayout = readerLayout === "horizontal" ? "vertical" : "horizontal";
   readerPageIdx = 0;
@@ -2127,7 +2313,7 @@ async function waitForJob(jobId, progressElement) {
   }
 }
 
-async function triggerSimpleTranslation(targetLang, forceTranslate = false) {
+async function triggerSimpleTranslation(targetLang, forceTranslate = false, sourceVersionId = null) {
   if (!currentBookId) return;
   if (forceTranslate && !confirm("Dịch lại từ đầu? Quá trình sẽ dùng token cho toàn bộ sách.")) return;
   const provider = $("detailProviderSelect").value;
@@ -2145,7 +2331,8 @@ async function triggerSimpleTranslation(targetLang, forceTranslate = false) {
         provider,
         translate_model: null,
         translation_style: "auto",
-        force_translate: forceTranslate
+        force_translate: forceTranslate,
+        source_version_id: sourceVersionId
       })
     });
     await refreshCurrentBook();
@@ -2327,13 +2514,17 @@ async function loadTranslationPanelModels(forceRefresh = false) {
   }
 }
 
-async function openTranslationPanel(targetLang = "vi", forceTranslate = false, previewContext = null) {
+async function openTranslationPanel(targetLang = "vi", forceTranslate = false, previewContext = null, sourceVersionId = null) {
   if (!currentBookDetail || !currentBookId) return;
+  if (sourceVersionId) {
+    sourceVersionSelections.set(`${currentBookId}:${targetLang}`, sourceVersionId);
+  }
   const provider = $("detailProviderSelect").value;
   const preview = previewContext?.preview || null;
   translationPanelState = {
     bookId: currentBookId,
     targetLang,
+    sourceVersionId,
     force: forceTranslate,
     model: preview?.model || getConfiguredTranslationModel(provider),
     style: preview?.translation_style || "auto",
@@ -2402,6 +2593,18 @@ async function submitBookTranslation() {
     syncTranslationPanelControls();
     return;
   }
+  const selectedSourceId = document.querySelector(
+    `#editionsMatrix [data-source-version="${state.targetLang}"]`
+  )?.value || state.sourceVersionId || null;
+  const selectedSource = currentBookDetail?.source_versions?.find(
+    (version) => version.source_version_id === selectedSourceId
+  );
+  const selectedSourceLanguage = String(selectedSource?.language || "").toLowerCase().split("-")[0];
+  if (selectedSourceLanguage && selectedSourceLanguage === state.targetLang) {
+    state.status = `Nguồn đang chọn đã là ${LANG_META[state.targetLang]?.label || state.targetLang}. Hãy đổi nguồn hoặc ngôn ngữ đích.`;
+    syncTranslationPanelControls();
+    return;
+  }
   const request = {
     target_lang: state.targetLang,
     provider,
@@ -2409,7 +2612,8 @@ async function submitBookTranslation() {
     translation_style: state.style || "auto",
     resolved_translation_style: previewMode ? null : state.resolvedStyle,
     force_translate: state.force,
-    translation_id: state.translationId
+    translation_id: state.translationId,
+    source_version_id: selectedSourceId
   };
   state.busy = true;
   state.status = previewMode ? "Đang chuẩn bị bản dịch thử..." : "Đang dịch sách...";
