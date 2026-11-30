@@ -45,6 +45,7 @@ SpeedProfile = Literal["safe", "balanced", "fast"]
 
 class AppSettings(BaseModel):
     provider: ProviderType = "gemini_sub"
+    translation_provider: ProviderType | None = None
     capture_speed: SpeedProfile = "safe"
     gemini_sub_model: str = "gemini-4-hydrogen-low"
     chatgpt_sub_model: str = ""

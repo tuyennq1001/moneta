@@ -25,6 +25,7 @@ class JobRecord:
     latest_page: str = ""
     output_epub: str = ""
     error: str = ""
+    result: dict[str, Any] = field(default_factory=dict)
     logs: deque[str] = field(default_factory=lambda: deque(maxlen=150))
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
@@ -47,6 +48,7 @@ class JobRecord:
             "latest_page": self.latest_page,
             "output_epub": self.output_epub,
             "error": self.error,
+            "result": self.result,
             "logs": list(self.logs),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -141,6 +143,7 @@ class JobManager:
                         rec.message = res.get("message") or "Đã dừng tiến trình."
                     else:
                         rec.status = "completed"
+                        rec.result = dict(res)
                         if res.get("output_epub"):
                             rec.output_epub = str(res["output_epub"])
                         if res.get("message"):

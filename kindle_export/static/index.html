@@ -43,6 +43,12 @@
 
     <!-- Main Content Area (3 mutually exclusive views) -->
     <main class="main-panel">
+      <section id="amazonLoginBanner" class="card banner-warn" hidden>
+        <strong id="amazonLoginMessage" role="status"></strong>
+        <button id="stopAmazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden>Dừng đăng nhập</button>
+        <button id="retryAmazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden>Thử đăng nhập lại</button>
+      </section>
+
       <!-- Global Missing AI Warning Banner -->
       <section id="missingAiBanner" class="card banner-warn" style="display:none;">
         <div>
@@ -78,7 +84,7 @@
                 <option value="read.amazon.co.jp">🇯🇵 read.amazon.co.jp (Nhật)</option>
                 <option value="read.amazon.com">🇺🇸 read.amazon.com (Quốc tế)</option>
               </select>
-              <button id="amazonLoginBtn" type="button" class="btn btn-secondary btn-sm">🔑 Đăng nhập Amazon</button>
+              <button id="amazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden>🔑 Đăng nhập Amazon</button>
               <button id="amazonLibraryBtn" type="button" class="btn btn-secondary btn-sm">🔄 Quét kệ sách</button>
             </div>
             <select id="libraryBookSelect" style="display:none;">
@@ -118,10 +124,44 @@
                   <button type="button" class="lang-pill active" data-lang="vi">🇻🇳 Tiếng Việt</button>
                   <button type="button" class="lang-pill" data-lang="en">🇬🇧 Tiếng Anh</button>
                   <button type="button" class="lang-pill" data-lang="ja">🇯🇵 Tiếng Nhật</button>
+                  <button type="button" class="lang-pill" data-lang="zh">🇨🇳 Tiếng Trung</button>
+                  <button type="button" class="lang-pill" data-lang="ko">🇰🇷 Tiếng Hàn</button>
+                  <button type="button" class="lang-pill" data-lang="fr">🇫🇷 Tiếng Pháp</button>
+                  <button type="button" class="lang-pill" data-lang="de">🇩🇪 Tiếng Đức</button>
                 </div>
                 <p id="newLangHint" class="muted-text" style="margin-top:6px;">
                   Phụ thuộc ngôn ngữ gốc của sách (nếu trùng ngôn ngữ gốc, hệ thống sẽ giữ nguyên bản gốc).
                 </p>
+                <div class="auto-translation-advanced">
+                  <label class="translation-advanced-check">
+                    <input id="autoTranslationAdvanced" type="checkbox" aria-controls="autoTranslationOptions" />
+                    Dịch nâng cao
+                  </label>
+                  <div id="autoTranslationOptions" class="translation-advanced-options" hidden>
+                    <div class="auto-translation-model-field">
+                      <label for="autoTranslationModel">Model dịch</label>
+                      <select id="autoTranslationModel"></select>
+                      <div class="auto-translation-model-footer">
+                        <small id="autoTranslationModelStatus" class="muted-text"></small>
+                        <button id="refreshAutoTranslationModelsBtn" type="button" class="btn btn-secondary btn-sm" aria-label="Tải lại danh sách model">↻ Tải lại</button>
+                      </div>
+                    </div>
+                    <label>
+                      Phong cách
+                      <select id="autoTranslationStyle">
+                        <option value="auto">Tự động theo nội dung sách</option>
+                        <option value="natural">Tự nhiên</option>
+                        <option value="novel">Tiểu thuyết</option>
+                        <option value="technical">Khoa học / kỹ thuật</option>
+                        <option value="guide">Giáo trình / hướng dẫn</option>
+                      </select>
+                    </label>
+                    <label class="translation-advanced-check">
+                      <input id="autoTranslationPreview" type="checkbox" />
+                      Dịch thử trước khi dịch cả sách
+                    </label>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -191,6 +231,11 @@
 
       <!-- VIEW B: BOOK DETAIL -->
       <section id="viewDetail" class="view-section" style="display:none;">
+        <div id="detailLoadError" class="card banner-warn detail-load-error" role="status" hidden>
+          <span id="detailLoadErrorText"></span>
+          <button id="retryDetailLoadBtn" type="button" class="btn btn-secondary btn-sm">↻ Tải lại</button>
+        </div>
+
         <!-- Book Header -->
         <header class="card detail-header">
           <div id="detailTitleDisplay" class="detail-title-wrap">
@@ -228,6 +273,7 @@
             <div class="job-actions">
               <span id="jobTokenBadge" class="token-badge">0 tokens</span>
               <button id="livePreviewWhileRunningBtn" type="button" class="btn btn-secondary btn-sm">👁 Đọc thử phần đã xong</button>
+              <button id="reviewTranslationPreviewBtn" type="button" class="btn btn-secondary btn-sm" style="display:none;">👁 Xem bản dịch thử</button>
               <button id="resumeJobBtn" type="button" class="btn btn-primary btn-sm" style="display:none;" title="Chạy tiếp từ chỗ đã dừng. Phần đã xử lý/dịch xong được giữ nguyên, không tốn thêm.">▶ Tiếp tục</button>
               <button id="stopJobBtn" type="button" class="btn btn-danger btn-sm">⏹ Dừng</button>
             </div>
@@ -245,7 +291,7 @@
         <section id="partialBanner" class="card banner-warn" style="display:none;">
           <div>
             <strong id="partialTitle">⏸ Sách chưa lấy đủ trang</strong>
-            <p class="banner-desc">Hãy lấy nốt các trang còn lại để hoàn tất Bản gốc trước khi dịch sang ngôn ngữ khác.</p>
+            <p id="partialDescription" class="banner-desc">Hãy lấy nốt các trang còn lại để hoàn tất Bản gốc trước khi dịch sang ngôn ngữ khác.</p>
           </div>
           <div class="banner-actions">
             <button id="resumeCaptureBtn" type="button" class="btn btn-primary btn-sm">▶ Lấy nốt các trang còn lại</button>
@@ -261,6 +307,10 @@
               <p class="muted-text">Hoàn tất Bản gốc trước, sau đó có thể dịch sang các ngôn ngữ phù hợp với sách.</p>
             </div>
             <div class="matrix-tools">
+              <label class="translation-advanced-toggle" title="Bật để chọn model, phong cách dịch và xem thử trước">
+                <input id="translationAdvancedToggle" type="checkbox" />
+                Dịch nâng cao
+              </label>
               <select id="detailProviderSelect" class="select-sm">
                 <option value="gemini_sub">✨ Gemini Subscribe</option>
                 <option value="chatgpt_sub">💬 ChatGPT Subscribe</option>
@@ -334,6 +384,10 @@
             <button type="button" class="rmode-btn" data-rmode="vi">🇻🇳 Tiếng Việt</button>
             <button type="button" class="rmode-btn" data-rmode="en">🇬🇧 Tiếng Anh</button>
             <button type="button" class="rmode-btn" data-rmode="ja">🇯🇵 Tiếng Nhật</button>
+            <button type="button" class="rmode-btn" data-rmode="zh">🇨🇳 Tiếng Trung</button>
+            <button type="button" class="rmode-btn" data-rmode="ko">🇰🇷 Tiếng Hàn</button>
+            <button type="button" class="rmode-btn" data-rmode="fr">🇫🇷 Tiếng Pháp</button>
+            <button type="button" class="rmode-btn" data-rmode="de">🇩🇪 Tiếng Đức</button>
           </div>
 
           <div class="reader-right">
@@ -432,10 +486,11 @@
       <hr class="divider" />
       <h4>Tài khoản Amazon Kindle</h4>
       <div class="inline-controls" style="margin-top:0;">
-        <span id="setAmazonStatus" class="muted-text"></span>
-        <div class="btn-group">
+        <span id="setAmazonStatus" class="muted-text" role="status"></span>
+        <div class="banner-actions">
           <button id="setLoginAmazonJpBtn" type="button" class="btn btn-secondary btn-sm">🇯🇵 Đăng nhập Amazon JP</button>
           <button id="setLoginAmazonComBtn" type="button" class="btn btn-secondary btn-sm">🇺🇸 Đăng nhập Amazon.com</button>
+          <button id="setStopAmazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden>Dừng đăng nhập</button>
         </div>
       </div>
 
@@ -444,17 +499,21 @@
       <div class="form-grid-2">
         <div>
           <label>Model Gemini Subscribe</label>
-          <input id="setGeminiSubModel" type="text" value="gemini-4-hydrogen-low" />
+          <select id="setGeminiSubModel"></select>
           <div class="sub-login-row">
             <span id="setGeminiSubStatus" class="muted-text"></span>
+            <span id="setGeminiModelStatus" class="muted-text"></span>
+            <button id="refreshGeminiModelsBtn" type="button" class="btn btn-secondary btn-sm">Tải model</button>
             <button id="loginGeminiSubBtn" type="button" class="btn btn-secondary btn-sm">Mở Gemini App</button>
           </div>
         </div>
         <div>
           <label>Model ChatGPT Subscribe (để trống = mặc định)</label>
-          <input id="setChatgptSubModel" type="text" placeholder="Mặc định tài khoản ChatGPT" />
+          <select id="setChatgptSubModel"></select>
           <div class="sub-login-row">
             <span id="setChatgptSubStatus" class="muted-text"></span>
+            <span id="setChatgptModelStatus" class="muted-text"></span>
+            <button id="refreshChatgptModelsBtn" type="button" class="btn btn-secondary btn-sm">Tải model</button>
             <button id="loginChatgptSubBtn" type="button" class="btn btn-secondary btn-sm">Đăng nhập ChatGPT</button>
           </div>
         </div>

@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import selectors
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from io import BytesIO
 from pathlib import Path
@@ -22,6 +25,133 @@ class AIError(RuntimeError):
 
 class AIRefusalError(AIError):
     """Non-retryable content policy refusal."""
+
+
+_MODEL_CATALOG_LOCK = threading.Lock()
+_MODEL_CATALOG_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
+
+
+def _parse_gemini_models(output: str) -> list[dict[str, str]]:
+    models: list[dict[str, str]] = []
+    for line in output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and re.fullmatch(r"[a-zA-Z0-9._-]+", parts[0]):
+            models.append({"id": parts[0], "name": parts[1], "default": "false"})
+    return models
+
+
+def _list_codex_models(codex_bin: str) -> list[dict[str, str]]:
+    process = subprocess.Popen(
+        [codex_bin, "app-server", "--listen", "stdio://"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    if not process.stdin or not process.stdout:
+        process.kill()
+        raise AIError("Không khởi chạy được Codex App Server.")
+
+    selector = selectors.DefaultSelector()
+    selector.register(process.stdout, selectors.EVENT_READ)
+
+    def _send(message: dict[str, Any]) -> None:
+        process.stdin.write(json.dumps(message) + "\n")
+        process.stdin.flush()
+
+    def _response_for(request_id: int) -> dict[str, Any]:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if not selector.select(deadline - time.monotonic()):
+                break
+            line = process.stdout.readline()
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if message.get("id") == request_id:
+                return message
+        raise AIError("Codex không phản hồi danh sách model trong thời gian chờ.")
+
+    try:
+        _send(
+            {
+                "method": "initialize",
+                "id": 0,
+                "params": {
+                    "clientInfo": {
+                        "name": "moneta",
+                        "title": "Moneta",
+                        "version": "1.0.0",
+                    }
+                },
+            }
+        )
+        initialize_response = _response_for(0)
+        if initialize_response.get("error"):
+            raise AIError(str(initialize_response["error"].get("message") or "Codex khởi tạo thất bại."))
+        _send({"method": "initialized"})
+        _send({"method": "model/list", "id": 1, "params": {"limit": 100}})
+        response = _response_for(1)
+        if response.get("error"):
+            raise AIError(str(response["error"].get("message") or "Codex không trả danh sách model."))
+        entries = response.get("result", {}).get("data", [])
+        return [
+            {
+                "id": str(entry["model"]),
+                "name": str(entry.get("displayName") or entry["model"]),
+                "default": "true" if entry.get("isDefault") else "false",
+            }
+            for entry in entries
+            if entry.get("model")
+        ]
+    finally:
+        selector.close()
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+
+
+def list_available_models(provider: str, force_refresh: bool = False) -> list[dict[str, str]]:
+    provider_name = (provider or "").strip().lower()
+    if provider_name not in ("gemini_sub", "chatgpt_sub"):
+        raise AIError("Danh sách model Subscribe không hỗ trợ provider này.")
+
+    now = time.monotonic()
+    with _MODEL_CATALOG_LOCK:
+        cached = _MODEL_CATALOG_CACHE.get(provider_name)
+        if cached and not force_refresh and now - cached[0] < 120:
+            return list(cached[1])
+
+    if provider_name == "gemini_sub":
+        agy_bin = find_agy_bin()
+        if not agy_bin:
+            raise AIError("Không tìm thấy agy CLI. Cài Gemini / Antigravity rồi thử lại.")
+        result = subprocess.run(
+            [agy_bin, "models"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise AIError(f"Không tải được danh sách model Gemini: {detail[:400]}")
+        models = _parse_gemini_models(result.stdout)
+        if not models:
+            raise AIError("Gemini không trả danh sách model.")
+    else:
+        codex_bin = find_codex_bin()
+        if not codex_bin:
+            raise AIError("Không tìm thấy Codex CLI. Cài hoặc mở ChatGPT rồi thử lại.")
+        models = _list_codex_models(codex_bin)
+
+    with _MODEL_CATALOG_LOCK:
+        _MODEL_CATALOG_CACHE[provider_name] = (time.monotonic(), models)
+    return list(models)
 
 
 OCR_JSON_SCHEMA: dict[str, Any] = {

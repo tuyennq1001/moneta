@@ -433,6 +433,8 @@ body {
 .banner-warn strong { color: #92400e; font-size: 13.5px; }
 .banner-desc { margin: 3px 0 0; color: #78350f; font-size: 12.5px; }
 .banner-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.detail-load-error[hidden] { display: none; }
+#amazonLoginBanner[hidden], .btn[hidden] { display: none; }
 
 /* Book Detail */
 .detail-header {
@@ -503,6 +505,40 @@ body {
 .edition-state.ready { color: var(--success); font-weight: 600; }
 .edition-state.partial { color: #b45309; font-weight: 600; }
 .edition-actions { display: flex; align-items: center; gap: 8px; }
+.edition-history { width: 100%; margin-top: 8px; }
+.edition-history summary { cursor: pointer; color: var(--primary); font-size: 12px; font-weight: 600; }
+.edition-history-list { display: grid; gap: 6px; margin-top: 8px; }
+.edition-history-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; padding: 7px 0; border-top: 1px solid var(--border); font-size: 12px; }
+.translation-advanced-toggle, .translation-advanced-check { display: flex; align-items: center; gap: 8px; width: fit-content; cursor: pointer; white-space: nowrap; }
+.translation-advanced-toggle { color: var(--muted); font-size: 12.5px; font-weight: 600; }
+.translation-advanced-toggle input, .translation-advanced-check input { accent-color: var(--primary); }
+.auto-translation-model-field, .translation-model-field { display: grid; gap: 5px; }
+.auto-translation-model-footer, .translation-model-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.auto-translation-model-field small, .translation-model-field small { color: var(--muted); font-size: 11px; }
+.translation-panel { padding: 14px 16px; background: #f8fafc; border-bottom: 1px solid var(--border); display: grid; gap: 12px; }
+.translation-panel-head, .translation-panel-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.translation-panel-head p { margin: 3px 0 0; font-size: 12px; }
+.translation-panel-fields { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr) minmax(190px, auto); align-items: start; gap: 12px; }
+.translation-panel-fields label:not(.translation-advanced-check) { display: grid; gap: 5px; margin-bottom: 0; }
+.translation-panel-fields select { width: 100%; }
+.translation-panel-fields small { color: var(--muted); font-size: 11px; }
+.translation-model-footer button, .auto-translation-model-footer button { white-space: nowrap; }
+.translation-panel-fields > .translation-advanced-check { margin-top: 25px; }
+.translation-panel-preview[hidden], .translation-panel-status[hidden] { display: none; }
+.translation-panel-preview { padding-top: 12px; border-top: 1px solid var(--border); display: grid; gap: 8px; }
+.translation-panel-preview h4 { margin: 0; }
+.translation-panel-preview-blocks { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px; max-height: 320px; overflow: auto; }
+.translation-preview-block { padding: 10px 12px; margin-top: 8px; background: #f8fafc; border: 1px solid var(--border); border-radius: 7px; }
+.translation-preview-block p { margin: 6px 0 0; white-space: pre-wrap; }
+.translation-panel-status { margin: 0; }
+.translation-panel-footer { justify-content: flex-end; }
+
+@media (max-width: 760px) {
+  .matrix-tools { flex-wrap: wrap; justify-content: flex-start; }
+  .translation-panel-fields { grid-template-columns: 1fr; }
+  .translation-panel-fields > .translation-advanced-check { margin-top: 0; }
+  .translation-panel-head, .translation-panel-footer { align-items: flex-start; flex-direction: column; }
+}
 
 /* Job Progress */
 .job-card { border-left: 4px solid var(--primary); }
@@ -872,6 +908,7 @@ input[type="text"], input[type="password"], input[type="number"], select {
 .btn-secondary:hover { background: #cbd5e1; }
 .btn-danger { background: var(--danger); color: #fff; }
 .btn-danger-outline { background: transparent; border-color: #fca5a5; color: var(--danger); }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .form-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .form-grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }

@@ -6,6 +6,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private var webView: WKWebView!
     private var serverProcess: Process?
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+    private var backendMonitorTimer: Timer?
+    private var backendHealthCheckInFlight = false
+    private var backendWasUnavailable = false
+    private var backendOutageStartedAt: Date?
+    private var lastBackendStartAttempt = Date.distantPast
+    private var ownsBackendProcess = false
 
     #if DEBUG
     private let appTitle = "Moneta Dev [DEV]"
@@ -169,13 +175,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             guard let self = self else { return }
             if healthy {
                 DispatchQueue.main.async {
+                    self.backendWasUnavailable = false
+                    self.backendOutageStartedAt = nil
                     self.webView.load(URLRequest(url: self.baseURL))
+                    self.startBackendMonitor()
                 }
                 return
             }
 
             DispatchQueue.global(qos: .userInitiated).async {
                 self.startBackendProcess()
+                DispatchQueue.main.async {
+                    self.backendWasUnavailable = true
+                    self.backendOutageStartedAt = Date()
+                }
                 for _ in 0..<45 {
                     let sem = DispatchSemaphore(value: 0)
                     var ok = false
@@ -186,7 +199,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     sem.wait()
                     if ok {
                         DispatchQueue.main.async {
+                            self.backendWasUnavailable = false
+                            self.backendOutageStartedAt = nil
                             self.webView.load(URLRequest(url: self.baseURL))
+                            self.startBackendMonitor()
                         }
                         return
                     }
@@ -194,6 +210,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 }
 
                 DispatchQueue.main.async {
+                    self.backendWasUnavailable = true
+                    self.backendOutageStartedAt = self.backendOutageStartedAt ?? Date()
                     let errHTML = """
                     <!DOCTYPE html><html><body style="font-family:-apple-system;padding:40px;background:#0f172a;color:#fca5a5;">
                     <h2>Không khởi động được Backend Python</h2>
@@ -201,12 +219,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     </body></html>
                     """
                     self.webView.loadHTMLString(errHTML, baseURL: nil)
+                    self.startBackendMonitor()
                 }
             }
         }
     }
 
+    private func startBackendMonitor() {
+        guard backendMonitorTimer == nil else { return }
+        backendMonitorTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            self?.checkBackendHealth()
+        }
+    }
+
+    private func checkBackendHealth() {
+        guard !backendHealthCheckInFlight else { return }
+        backendHealthCheckInFlight = true
+        isServerHealthy { [weak self] healthy in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                self.backendHealthCheckInFlight = false
+                if healthy {
+                    let shouldReload = self.backendWasUnavailable
+                    self.backendWasUnavailable = false
+                    self.backendOutageStartedAt = nil
+                    if shouldReload {
+                        self.webView.load(URLRequest(url: self.baseURL))
+                    }
+                    return
+                }
+
+                if self.backendOutageStartedAt == nil {
+                    self.backendOutageStartedAt = Date()
+                }
+                let now = Date()
+                let outageDuration = now.timeIntervalSince(self.backendOutageStartedAt ?? now)
+                guard outageDuration >= 15 else { return }
+                self.backendWasUnavailable = true
+                let retryDelayElapsed = now.timeIntervalSince(self.lastBackendStartAttempt) >= 15
+                let ownedProcessRunning = self.ownsBackendProcess && self.serverProcess?.isRunning == true
+                guard retryDelayElapsed, !ownedProcessRunning || outageDuration >= 30 else { return }
+
+                if ownedProcessRunning {
+                    self.serverProcess?.terminate()
+                }
+                self.startBackendProcess()
+            }
+        }
+    }
+
     private func startBackendProcess() {
+        guard serverProcess?.isRunning != true else { return }
+        lastBackendStartAttempt = Date()
+        ownsBackendProcess = true
         let projectDir = resolveProjectDir()
         let configuredDataDir = ProcessInfo.processInfo.environment["MONETA_DATA_DIR"]
         let dataDir = configuredDataDir.map { URL(fileURLWithPath: $0).standardizedFileURL }

@@ -7,6 +7,7 @@ import re
 import shutil
 import threading
 import unicodedata
+from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from typing import Any
 from PIL import Image, ImageStat
 
 from .config import BOOKS_DIR
+from .capture_validation import validate_capture_files
 from .models import BookMetadata, utc_now_iso
 
 _BATCH_TOTAL_CACHE: dict[tuple[str, float], int] = {}
@@ -28,6 +30,18 @@ _LANG_NAME_TO_CODE = {
     "french": "fr",
     "german": "de",
 }
+
+
+def _history_timestamp(value: Any) -> float:
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
 
 
 def _normalize_lang_code(raw: str) -> str:
@@ -208,6 +222,23 @@ class BookWorkspace:
         safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", target_lang.lower()) or "vi"
         return self.cache_dir / f"translated_{safe_lang}.json"
 
+    @property
+    def translation_history_path(self) -> Path:
+        return self.cache_dir / "translation_history.json"
+
+    @property
+    def translation_runs_path(self) -> Path:
+        return self.cache_dir / "translation_runs.json"
+
+    def translation_run_document_path(self, translation_id: str) -> Path:
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", translation_id) or "translation"
+        return self.cache_dir / "translation_runs" / safe_id / "translated.json"
+
+    def translation_version_document_path(self, target_lang: str, translation_id: str) -> Path:
+        safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", target_lang.lower()) or "vi"
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", translation_id) or "translation"
+        return self.cache_dir / "translation_versions" / safe_lang / f"{safe_id}.json"
+
     def clear_pages_and_cache(self) -> None:
         self.archive_ocr_by_md5()
         for folder in (self.pages_dir, self.ocr_cache_dir, self.assets_dir):
@@ -240,6 +271,46 @@ class BookWorkspace:
         for p in pages:
             shutil.copy2(p, backup_dir / p.name)
         return backup_dir
+
+    def backup_capture_state(self) -> Path:
+        """Keep the current capture and OCR snapshot while a full recapture is staged."""
+        backup_dir = self.cache_dir / "_capture_backup"
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        for source in (self.pages_dir, self.ocr_cache_dir, self.assets_dir):
+            if source.is_dir():
+                shutil.copytree(source, backup_dir / source.name)
+        for source in (self.merged_path, self.meta_path):
+            if source.is_file():
+                shutil.copy2(source, backup_dir / source.name)
+        return backup_dir
+
+    def restore_capture_state_backup(self) -> bool:
+        backup_dir = self.cache_dir / "_capture_backup"
+        if not backup_dir.is_dir():
+            return False
+        for name in ("pages", "ocr", "assets"):
+            current = self.root / name if name != "ocr" else self.ocr_cache_dir
+            saved = backup_dir / name
+            if current.exists():
+                shutil.rmtree(current, ignore_errors=True)
+            if saved.is_dir():
+                current.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(saved, current)
+        for name, current in (("merged.json", self.merged_path), ("book.json", self.meta_path)):
+            saved = backup_dir / name
+            if current.exists():
+                current.unlink()
+            if saved.is_file():
+                shutil.copy2(saved, current)
+        shutil.rmtree(backup_dir, ignore_errors=True)
+        return True
+
+    def cleanup_capture_state_backup(self) -> None:
+        backup_dir = self.cache_dir / "_capture_backup"
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
 
     def restore_pages_backup_if_better(self) -> bool:
         backup_dir = self.cache_dir / "_pages_backup"
@@ -385,6 +456,16 @@ class BookWorkspace:
             "en": {"ready": False, "filename": "", "size_kb": 0},
             "ja": {"ready": False, "filename": "", "size_kb": 0},
         }
+        known_history: dict[str, dict[str, Any]] = {}
+        if self.translation_history_path.is_file():
+            try:
+                raw_history = json.loads(self.translation_history_path.read_text(encoding="utf-8"))
+                for entry in raw_history.get("versions", []):
+                    filename = str(entry.get("filename") or "")
+                    if filename:
+                        known_history[filename] = entry
+            except Exception:
+                known_history = {}
         if self.exports_dir.exists():
             for ep in sorted(
                 self.exports_dir.glob("*.epub"),
@@ -408,31 +489,108 @@ class BookWorkspace:
                             "size_kb": size_kb,
                         }
                 else:
-                    m_lang = re.search(r"_([a-z]{2,3})$", stem)
+                    m_lang = re.search(r"_([a-z]{2,3})(?:_([a-z0-9-]+))?$", stem)
                     if m_lang:
                         lang_k = m_lang.group(1)
-                        if lang_k not in editions or not editions[lang_k]["ready"]:
+                        version = known_history.get(ep.name, {})
+                        history_entry = {
+                            "filename": ep.name,
+                            "size_kb": size_kb,
+                            "updated_at": version.get("created_at") or ep.stat().st_mtime,
+                            "translation_id": version.get("translation_id", ""),
+                            "provider": version.get("provider", ""),
+                            "model": version.get("model", ""),
+                            "style": version.get("resolved_translation_style")
+                            or version.get("translation_style", ""),
+                        }
+                        editions.setdefault(
+                            lang_k,
+                            {"ready": False, "filename": "", "size_kb": 0},
+                        )
+                        editions[lang_k].setdefault("history", []).append(history_entry)
+                        if not editions[lang_k]["ready"]:
                             editions[lang_k] = {
                                 "ready": True,
                                 "filename": ep.name,
                                 "size_kb": size_kb,
+                                "history": [history_entry],
                             }
 
-        for lang_k in ("vi", "en", "ja"):
+        for lang_k in editions:
+            if lang_k in editions and editions[lang_k].get("history"):
+                editions[lang_k]["history"].sort(
+                    key=lambda entry: _history_timestamp(entry.get("updated_at")),
+                    reverse=True,
+                )
+                latest = editions[lang_k]["history"][0]
+                editions[lang_k]["filename"] = latest["filename"]
+                editions[lang_k]["size_kb"] = latest["size_kb"]
+
+        from .translator import LANGUAGE_NAMES
+
+        for lang_k in LANGUAGE_NAMES:
             part = self.translation_partial_progress(lang_k)
             if part:
                 editions.setdefault(lang_k, {"ready": False, "filename": "", "size_kb": 0})
                 editions[lang_k]["partial"] = part
+
+        translation_runs = []
+        if self.translation_runs_path.is_file():
+            try:
+                raw_runs = json.loads(self.translation_runs_path.read_text(encoding="utf-8"))
+                translation_runs = [
+                    {
+                        key: entry.get(key)
+                        for key in (
+                            "translation_id",
+                            "target_lang",
+                            "status",
+                            "request",
+                            "created_at",
+                            "updated_at",
+                            "filename",
+                            "model",
+                            "resolved_translation_style",
+                        )
+                        if key in entry
+                    }
+                    for entry in raw_runs.get("runs", [])
+                    if isinstance(entry, dict)
+                    and entry.get("status") in ("running", "stopped", "failed", "preview_ready")
+                ]
+            except Exception:
+                translation_runs = []
 
         asin = meta.asin
         if not asin and self.book_id.startswith("asin-") and len(self.book_id) == 15:
             asin = self.book_id[5:].upper()
 
         page_count = len(pages)
+        capture_integrity = "unknown"
+        missing_sections: list[str] = []
         if page_count == 0:
             capture_state = "empty"
         elif meta.capture_complete:
-            capture_state = "complete"
+            if meta.source_type != "autopilot":
+                capture_state = "complete"
+                capture_integrity = "verified"
+            else:
+                validation = validate_capture_files(
+                    self.merged_path, self.cache_dir / "publisher_meta.json"
+                )
+                capture_integrity = str(validation.get("status") or "unknown")
+                missing_sections = [
+                    str(label)
+                    for label in validation.get("missing_sections", [])
+                    if str(label).strip()
+                ]
+                if capture_integrity == "incomplete":
+                    capture_state = "incomplete"
+                elif meta.capture_start_verified or capture_integrity == "verified":
+                    capture_state = "complete"
+                    capture_integrity = "verified"
+                else:
+                    capture_state = "unverified"
         else:
             capture_state = "partial"
 
@@ -442,11 +600,14 @@ class BookWorkspace:
             "book_dir": str(self.root),
             "page_count": page_count,
             "capture_state": capture_state,
+            "capture_integrity": capture_integrity,
+            "capture_missing_sections": missing_sections,
             "source_lang": self.detect_source_language(),
             "ocr_done_count": ocr_done,
             "is_merged": self.merged_path.exists(),
             "available_translations": translations,
             "editions": editions,
+            "translation_runs": translation_runs,
             "exports": exports,
         }
 

@@ -73,6 +73,10 @@ class TranslatedDocument(BaseModel):
     target_language: str = "vi"
     provider: str = ""
     model: str = ""
+    translation_id: str = ""
+    translation_style: str = "natural"
+    resolved_translation_style: str = "natural"
+    created_at: str = Field(default_factory=utc_now_iso)
     cover_rel_path: str = ""
     glossary: list[dict[str, str]] = Field(default_factory=list)
     blocks: list[DocumentBlock] = Field(default_factory=list)
@@ -88,5 +92,6 @@ class BookMetadata(BaseModel):
     domain: str = "read.amazon.co.jp"
     capture_complete: bool = False
     started_from_beginning: bool = False
+    capture_start_verified: bool = False
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)

@@ -112,6 +112,18 @@ def _matches_any_meta(text: str, candidates: list[str]) -> bool:
     return False
 
 
+def _flatten_publisher_toc(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    flattened: list[dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        flattened.append(entry)
+        children = entry.get("entries")
+        if isinstance(children, list):
+            flattened.extend(_flatten_publisher_toc(children))
+    return flattened
+
+
 def load_book_toc_context(workspace: BookWorkspace) -> dict[str, Any]:
     """Load optional publisher TOC, metadata, and original merged blocks for TOC alignment."""
     pub_title = ""
@@ -250,9 +262,7 @@ def _build_chapters_from_publisher_toc(
     search_start = 0
     split_points: list[tuple[int, str]] = []  # (start_block_idx, chapter_title)
 
-    for entry in publisher_toc:
-        if not isinstance(entry, dict):
-            continue
+    for entry in _flatten_publisher_toc(publisher_toc):
         label = str(entry.get("label") or "").strip()
         if not label or _compact_norm(label) in _SKIP_PUB_TOC_LABELS:
             continue
@@ -320,11 +330,27 @@ def _group_frontmatter_cleanly(
     real frontmatter chapters (Foreword, Acknowledgments, Preface) if present."""
     result: list[tuple[str, list[DocumentBlock]]] = []
     cur_title = fallback_title
+    title_heading_found = False
     # Prefer translated frontmatter title heading if it matches the book title
     for fb in front_blocks[:4]:
         if fb.type == "heading" and fb.text.strip() and _matches_any_meta(fb.text, title_candidates):
             cur_title = fb.text.strip().rstrip(":：")
+            title_heading_found = True
             break
+    if not title_heading_found:
+        # If OCR starts mid-book, name the captured fragment from its own first heading
+        # instead of presenting the publisher's Japanese book title as a TOC chapter.
+        cur_title = next(
+            (
+                fb.text.strip()
+                for fb in front_blocks
+                if fb.type == "heading"
+                and fb.text.strip()
+                and not is_noise_heading(fb.text)
+                and _compact_norm(fb.text) not in _FRONTMATTER_SECTION_LABELS
+            ),
+            fallback_title,
+        )
     cur_blocks: list[DocumentBlock] = []
 
     for blk in front_blocks:

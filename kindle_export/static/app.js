@@ -4,9 +4,19 @@ let currentBookId = null;
 let currentBookDetail = null;
 let settingsData = null;
 let amazonStatus = null;
+let amazonStatusRevision = 0;
+let amazonLoginPending = false;
+let amazonStopPending = false;
+let amazonLibraryPending = false;
+let amazonLoginError = "";
+let amazonLoginRequired = false;
+let amazonLoginAttemptId = "";
 let translateImmediately = false;
 let selectedTargetLang = "vi";
 let selectedSpeedProfile = "safe";
+let translationPanelState = null;
+let translationAdvancedEnabled = false;
+let translationModelCatalog = {};
 
 const SPEED_HINTS = {
   safe: "🛡️ 2.2–4.8s/trang + tự nghỉ 8–15s mỗi 25–40 trang; vừa lật vừa đọc chữ ngầm nên vẫn nhanh & đọc thử được ngay.",
@@ -17,7 +27,11 @@ const SPEED_HINTS = {
 const LANG_META = {
   vi: { icon: "🇻🇳", label: "Tiếng Việt" },
   en: { icon: "🇬🇧", label: "Tiếng Anh" },
-  ja: { icon: "🇯🇵", label: "Tiếng Nhật" }
+  ja: { icon: "🇯🇵", label: "Tiếng Nhật" },
+  zh: { icon: "🇨🇳", label: "Tiếng Trung" },
+  ko: { icon: "🇰🇷", label: "Tiếng Hàn" },
+  fr: { icon: "🇫🇷", label: "Tiếng Pháp" },
+  de: { icon: "🇩🇪", label: "Tiếng Đức" }
 };
 
 // Reader state
@@ -87,6 +101,8 @@ function switchView(view) {
   $("viewReader").style.display = view === "reader" ? "flex" : "none";
   if (view === "new") {
     currentBookId = null;
+    translationPanelState = null;
+    translationAdvancedEnabled = false;
     renderSidebar();
     updateMissingAiBanner();
   }
@@ -106,6 +122,9 @@ function syncNewBookWorkflowUI() {
   if (langPanel) {
     langPanel.style.display = translateImmediately ? "block" : "none";
   }
+  if ($("autoTranslationOptions")) {
+    $("autoTranslationOptions").hidden = !$("autoTranslationAdvanced").checked;
+  }
   document.querySelectorAll(".tr-opt-btn").forEach((btn) => {
     const isYes = btn.dataset.translate === "yes";
     btn.classList.toggle("active", isYes === translateImmediately);
@@ -114,7 +133,7 @@ function syncNewBookWorkflowUI() {
   const known = detectKnownBookForInput();
   const knownSrc = known?.source_lang || "";
   if (knownSrc && selectedTargetLang === knownSrc) {
-    const fallback = ["vi", "en", "ja"].find((c) => c !== knownSrc) || "vi";
+    const fallback = Object.keys(LANG_META).find((c) => c !== knownSrc) || "vi";
     selectedTargetLang = fallback;
   }
 
@@ -218,7 +237,9 @@ async function loadSettings() {
   settingsData = await api("/api/settings");
   const defProv = settingsData.provider || "gemini_sub";
   if ($("autoProviderSelect")) $("autoProviderSelect").value = defProv;
-  if ($("detailProviderSelect")) $("detailProviderSelect").value = defProv;
+  if ($("detailProviderSelect")) {
+    $("detailProviderSelect").value = settingsData.translation_provider || defProv;
+  }
   selectedSpeedProfile = settingsData.capture_speed || "safe";
   syncSpeedProfileUI();
 
@@ -237,24 +258,80 @@ async function loadSettings() {
   updateMissingAiBanner();
 }
 
+function isAmazonLoginBusy() {
+  return amazonLoginPending || amazonStatus?.auth_job?.status === "running";
+}
+
+function isAmazonSessionError(message) {
+  return /Phiên đăng nhập Amazon (?:chưa có|đã hết hạn)/i.test(String(message || ""));
+}
+
+function syncAmazonCaptureButtons() {
+  const busy = isAmazonLoginBusy();
+  $("autoRunBtn").disabled = busy;
+  $("resumeCaptureBtn").disabled = busy && Boolean(currentBookDetail?.asin);
+  const buildButton = document.querySelector(".ed-capture-original-btn");
+  if (buildButton) {
+    buildButton.disabled = busy || currentBookDetail?.latest_job?.status === "running";
+  }
+}
+
+function renderAmazonLoginState() {
+  const job = amazonStatus?.auth_job;
+  const running = job?.status === "running";
+  const failed = job?.status === "failed";
+  const busy = isAmazonLoginBusy();
+  const stopping = running && (amazonStopPending || job.stop_requested);
+  const hasProfile = Boolean(amazonStatus?.has_profile);
+  const profileLabel = hasProfile ? "Có hồ sơ Chrome đã lưu" : "Chưa đăng nhập";
+  const loginRequired = !hasProfile || failed || amazonLoginRequired || Boolean(amazonLoginError);
+  const busyLabel = stopping ? "Đang dừng đăng nhập" : "Đang chờ đăng nhập";
+  const statusMessage = busy
+    ? stopping
+      ? "Đang dừng đăng nhập Amazon và đóng Chrome…"
+      : "Đang chờ đăng nhập Amazon. Hãy hoàn tất trên cửa sổ Chrome."
+    : job?.message || "";
+  const message = [statusMessage, amazonLoginError].filter(Boolean).join(" ");
+
+  $("amazonDot").className = `dot ${hasProfile && !loginRequired ? "ok" : "warn"}`;
+  $("amazonLabel").textContent = `Amazon: ${busy ? busyLabel : profileLabel}`;
+  $("amazonLoginBanner").hidden = !(busy || failed || amazonLoginError);
+  for (const [id, value] of [
+    ["amazonLoginMessage", message],
+    ["setAmazonStatus", message || `Amazon: ${profileLabel}`]
+  ]) {
+    if ($(id).textContent !== value) $(id).textContent = value;
+  }
+  for (const id of ["stopAmazonLoginBtn", "setStopAmazonLoginBtn"]) {
+    $(id).hidden = !running;
+    $(id).disabled = stopping;
+  }
+  $("retryAmazonLoginBtn").hidden = busy || !failed || !job.request?.domain;
+  $("amazonLoginBtn").hidden = busy || !loginRequired;
+  for (const id of ["amazonLoginBtn", "setLoginAmazonJpBtn", "setLoginAmazonComBtn"]) {
+    $(id).disabled = busy || amazonLibraryPending;
+  }
+  $("amazonLibraryBtn").disabled = busy || amazonLibraryPending;
+  syncAmazonCaptureButtons();
+}
+
 async function loadAmazonStatus() {
+  const revision = ++amazonStatusRevision;
   try {
-    amazonStatus = await api("/api/amazon/status");
-    const hasProf = Boolean(amazonStatus.has_profile);
-    $("amazonDot").className = `dot ${hasProf ? "ok" : "warn"}`;
-    $("amazonLabel").textContent = hasProf
-      ? "Amazon: Đã đăng nhập"
-      : "Amazon: Chưa đăng nhập";
-
-    const libBooks = amazonStatus.library?.books || [];
-    renderLibraryDropdown(libBooks);
-
-    if (amazonStatus.auth_job?.status === "running") {
-      $("autoLoginHint").textContent =
-        amazonStatus.auth_job.message || "Đang chờ đăng nhập Amazon...";
-    } else if (amazonStatus.auth_job?.status === "completed") {
-      $("autoLoginHint").textContent = "";
+    const status = await api("/api/amazon/status");
+    if (revision !== amazonStatusRevision) return;
+    const libraryChanged = JSON.stringify(amazonStatus?.library) !== JSON.stringify(status.library);
+    amazonStatus = status;
+    if (status.auth_job?.status === "failed") amazonLoginRequired = true;
+    if (
+      status.auth_job?.status === "completed" &&
+      status.auth_job.job_id === amazonLoginAttemptId
+    ) {
+      amazonLoginRequired = false;
+      amazonLoginAttemptId = "";
     }
+    if (libraryChanged) renderLibraryDropdown(status.library?.books || []);
+    renderAmazonLoginState();
     syncSpeedProfileUI();
     updateMissingAiBanner();
   } catch (_) {}
@@ -312,6 +389,10 @@ function renderSidebar() {
       let statusHtml = `<span>${b.page_count} trang</span>`;
       if (running) {
         statusHtml = `<span class="tag-running">⏳ Đang chạy</span>`;
+      } else if (b.capture_state === "incomplete") {
+        statusHtml = `<span class="tag-partial">⚠️ Thiếu chương</span>`;
+      } else if (b.capture_state === "unverified") {
+        statusHtml = `<span class="tag-partial">⚠️ Chưa xác minh</span>`;
       } else if (b.capture_state === "partial") {
         statusHtml = `<span class="tag-partial">⏸ Lấy dở</span>`;
       } else if (b.exports?.length) {
@@ -334,23 +415,57 @@ function renderSidebar() {
 }
 
 async function selectBook(bookId) {
+  if (currentBookId !== bookId) translationPanelState = null;
   currentBookId = bookId;
+  currentBookDetail = null;
   switchView("detail");
   renderSidebar();
-  await refreshCurrentBook();
+  $("detailLoadError").hidden = true;
+  $("detailTitleText").textContent = "Đang tải sách…";
+  $("detailSubtext").textContent = "Đang tải thông tin sách và các phiên bản EPUB.";
+  $("openReaderBtn").disabled = true;
+  $("jobPanel").style.display = "none";
+  $("partialBanner").style.display = "none";
+  $("editionsMatrix").innerHTML = `
+    <div class="edition-row">
+      <span class="edition-state">Đang tải trạng thái Bản gốc và các bản dịch…</span>
+    </div>`;
+  await refreshCurrentBook().catch(() => {});
 }
 
 async function refreshCurrentBook() {
   if (!currentBookId) return;
-  currentBookDetail = await api(`/api/books/${encodeURIComponent(currentBookId)}`);
-  if (currentView === "detail") {
-    renderDetailView();
+  const requestedBookId = currentBookId;
+  try {
+    const detail = await api(`/api/books/${encodeURIComponent(requestedBookId)}`);
+    if (requestedBookId !== currentBookId) return;
+    currentBookDetail = detail;
+    if (currentView === "detail") {
+      renderDetailView();
+    }
+  } catch (err) {
+    if (requestedBookId === currentBookId && currentView === "detail") {
+      $("detailLoadError").hidden = false;
+      $("detailLoadErrorText").textContent = currentBookDetail
+        ? `Chưa tải được trạng thái mới nhất (${err.message}). Thông tin đang hiển thị có thể đã cũ.`
+        : `Không tải được chi tiết sách (${err.message}). Hãy thử lại khi máy chủ cục bộ kết nối trở lại.`;
+      if (!currentBookDetail) {
+        $("detailTitleText").textContent = "Không tải được chi tiết sách";
+        $("detailSubtext").textContent = "Bản gốc và các bản dịch chưa được kiểm tra.";
+        $("editionsMatrix").innerHTML = `
+          <div class="edition-row">
+            <span class="edition-state">Chưa lấy được trạng thái EPUB. Hãy tải lại sau khi máy chủ kết nối.</span>
+          </div>`;
+      }
+    }
+    throw err;
   }
 }
 
 function renderDetailView() {
   const b = currentBookDetail;
   if (!b) return;
+  $("detailLoadError").hidden = true;
 
   $("detailTitleText").textContent = b.title || b.book_id;
   const dirText =
@@ -359,7 +474,11 @@ function renderDetailView() {
       : "Chữ ngang (lật phải)";
   const stateLabel =
     b.capture_state === "complete"
-      ? "Đã lấy đủ trang"
+      ? "Đã xác minh đủ sách"
+      : b.capture_state === "incomplete"
+      ? "Phát hiện thiếu chương"
+      : b.capture_state === "unverified"
+      ? "Chưa xác minh phần đầu"
       : b.capture_state === "partial"
       ? "Chưa lấy hết sách"
       : "Chưa có trang";
@@ -382,18 +501,53 @@ function renderDetailView() {
   // Job Progress Panel
   const job = b.latest_job;
   const isRunning = job?.status === "running";
+  if (job?.status === "failed" && isAmazonSessionError(job.error || job.message)) {
+    amazonLoginRequired = true;
+    renderAmazonLoginState();
+  }
   renderJobBanner(job);
 
   // Partial Banner
-  const showPartial = b.capture_state === "partial" && !isRunning;
+  const showPartial = ["partial", "incomplete", "unverified"].includes(
+    b.capture_state
+  ) && !isRunning;
   $("partialBanner").style.display = showPartial ? "flex" : "none";
   if (showPartial) {
-    $("partialTitle").textContent = `⏸ Sách chưa lấy đủ trang (hiện có ${b.page_count} trang)`;
-    $("resumeCaptureBtn").textContent = "▶ Lấy nốt các trang còn lại";
+    if (b.capture_state === "incomplete") {
+      const missing = (b.capture_missing_sections || []).join(", ");
+      $("partialTitle").textContent = missing
+        ? `⚠️ Đã tới cuối nhưng thiếu chương: ${missing}`
+        : "⚠️ Mục lục cho thấy sách đang thiếu chương";
+      $("partialDescription").textContent =
+        "Không dùng EPUB này để dịch tiếp. Hãy lấy lại từ Trang bìa; EPUB đã lưu vẫn được giữ lại.";
+      $("resumeCaptureBtn").textContent = "↻ Lấy lại từ Trang bìa";
+    } else if (b.capture_state === "unverified") {
+      $("partialTitle").textContent = "⚠️ Chưa xác minh được sách đã bắt đầu từ Trang bìa";
+      $("partialDescription").textContent =
+        "Chưa thể coi EPUB là đầy đủ. Hãy mở mục lục Kindle, kiểm tra mục đầu tiên rồi lấy lại từ Trang bìa.";
+      $("resumeCaptureBtn").textContent = "↻ Lấy lại từ Trang bìa";
+    } else {
+      $("partialTitle").textContent = `⏸ Sách chưa lấy hết trang (hiện có ${b.page_count} trang)`;
+      $("partialDescription").textContent =
+        "Tiếp tục lấy các trang còn lại để hoàn tất Bản gốc trước khi dịch.";
+      $("resumeCaptureBtn").textContent = "▶ Lấy nốt các trang còn lại";
+    }
   }
+  syncAmazonCaptureButtons();
 
-  // Editions Matrix
-  renderEditionsMatrix(b, isRunning);
+  // Keep the inline settings DOM stable while loading models or awaiting a translation job.
+  $("translationAdvancedToggle").checked = translationAdvancedEnabled;
+  $("translationAdvancedToggle").disabled = Boolean(
+    translationPanelState?.busy || translationPanelState?.loadingModels
+  );
+  $("detailProviderSelect").disabled = Boolean(
+    translationPanelState?.busy || translationPanelState?.loadingModels
+  );
+  const translationPanelVisible = translationPanelState?.bookId === b.book_id &&
+    Boolean($("editionsMatrix").querySelector(".translation-panel"));
+  if (!translationPanelVisible) {
+    renderEditionsMatrix(b, isRunning);
+  }
   updateMissingAiBanner();
 }
 
@@ -401,6 +555,7 @@ function renderJobBanner(job) {
   const panel = $("jobPanel");
   if (!job) {
     panel.style.display = "none";
+    $("reviewTranslationPreviewBtn").style.display = "none";
     return;
   }
   panel.style.display = "block";
@@ -424,6 +579,8 @@ function renderJobBanner(job) {
   $("resumeJobBtn").style.display = canResume ? "inline-flex" : "none";
   $("livePreviewWhileRunningBtn").style.display =
     job.status === "running" && currentBookDetail?.page_count > 0 ? "inline-flex" : "none";
+  $("reviewTranslationPreviewBtn").style.display =
+    job.result?.translation_preview ? "inline-flex" : "none";
 
   let pct = 0;
   if (job.total > 0) {
@@ -436,14 +593,22 @@ function renderJobBanner(job) {
 }
 
 function renderEditionsMatrix(b, isRunning) {
+  const translationPanelBusy = Boolean(
+    translationPanelState?.busy || translationPanelState?.loadingModels
+  );
+  $("translationAdvancedToggle").checked = translationAdvancedEnabled;
+  $("translationAdvancedToggle").disabled = translationPanelBusy;
+  $("detailProviderSelect").disabled = translationPanelBusy;
   const ed = b.editions || {};
   const hasPages = b.page_count > 0;
   const prov = $("detailProviderSelect").value;
   const aiReady = isProviderReady(prov);
   const srcLang = b.source_lang || "";
   const srcLangName = LANG_META[srcLang]?.label || "";
-  const isPartialCapture = b.capture_state === "partial";
   const isAutopilot = b.source_type === "autopilot";
+  const isPartialCapture = b.capture_state === "partial";
+  const isUnsafeCapture = isAutopilot &&
+    ["partial", "incomplete", "unverified"].includes(b.capture_state);
   const originalReady = Boolean(ed.original?.ready);
   const originalComplete = isAutopilot
     ? b.capture_state === "complete" && originalReady
@@ -457,12 +622,21 @@ function renderEditionsMatrix(b, isRunning) {
   let origStateHtml = "";
   let origActionsHtml = "";
 
-  if (origInfo.ready && isPartialCapture) {
+  if (origInfo.ready && isUnsafeCapture) {
     const dlUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(origInfo.filename)}`;
-    origStateHtml = `<span class="edition-state partial">⚠️ Bản tạm ${b.page_count} trang (${origInfo.size_kb} KB — chưa đủ sách)</span>`;
+    const detail = b.capture_state === "incomplete"
+      ? "mục lục phát hiện thiếu chương"
+      : b.capture_state === "unverified"
+      ? "chưa xác minh phần đầu"
+      : `${b.page_count} trang — chưa tới cuối sách`;
+    origStateHtml = `<span class="edition-state partial">⚠️ EPUB chưa đầy đủ (${detail})</span>`;
+    const captureAction = isAutopilot && b.asin
+      ? `<button type="button" class="btn btn-primary btn-sm ed-build-btn ed-capture-original-btn" data-mode="original" data-lang="vi" data-capture-original="1" data-resume-capture="1" ${isRunning || isAmazonLoginBusy() ? "disabled" : ""}>${b.capture_state === "partial" ? "▶ Lấy nốt trang" : "↻ Lấy lại từ Trang bìa"}</button>`
+      : "";
     origActionsHtml = `
       <button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="original">👁 Đọc thử</button>
-      <a class="btn btn-secondary btn-sm" href="${dlUrl}" download>⬇️ Lưu bản tạm</a>
+      <a class="btn btn-secondary btn-sm" href="${dlUrl}" download>⬇️ Tải EPUB hiện có</a>
+      ${captureAction}
     `;
   } else if (origInfo.ready) {
     const dlUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(origInfo.filename)}`;
@@ -473,15 +647,39 @@ function renderEditionsMatrix(b, isRunning) {
       <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="original" data-lang="vi" data-force="1" title="Đóng gói lại file EPUB Bản gốc từ dữ liệu OCR đã có. File EPUB cũ sẽ bị ghi đè." ${isRunning || !aiReady ? "disabled" : ""}>↻ Tạo lại</button>
     `;
   } else {
-    origStateHtml = isPartialCapture
+    origStateHtml = isUnsafeCapture
       ? `<span class="edition-state">Mới có ${b.page_count} trang (chưa đủ sách)</span>`
       : `<span class="edition-state">Chưa tạo</span>`;
-    const createOrigLabel = isPartialCapture
+    const createOrigLabel = isUnsafeCapture
       ? `Tạo bản tạm (${b.page_count} trang)`
       : "✨ Tạo Bản gốc";
-    origActionsHtml = `
-      <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="original" data-lang="vi" data-force="0" ${!hasPages || isRunning || !aiReady ? "disabled" : ""}>${createOrigLabel}</button>
-    `;
+    if (isAutopilot && isUnsafeCapture && b.asin) {
+      const recapture = b.capture_state !== "partial";
+      const captureLabel = recapture
+        ? "↻ Lấy lại từ Trang bìa"
+        : "▶ Lấy nốt trang còn lại";
+      const captureStatus = b.capture_state === "incomplete"
+        ? "Cần lấy lại các chương bị thiếu"
+        : b.capture_state === "unverified"
+        ? "Cần xác minh lại từ Trang bìa"
+        : `Mới có ${b.page_count} trang`;
+      origStateHtml = `<span class="edition-state partial">${captureStatus}</span>`;
+      origActionsHtml = `
+        <button type="button" class="btn btn-primary btn-sm ed-build-btn ed-capture-original-btn" data-mode="original" data-lang="vi" data-capture-original="1" data-resume-capture="1" title="${recapture ? "Lấy lại sách từ Trang bìa để xác minh đủ chương." : "Tiếp tục lấy các trang còn lại."}" ${isRunning || isAmazonLoginBusy() ? "disabled" : ""}>${captureLabel}</button>
+      `;
+    } else if (isAutopilot && !hasPages && b.asin) {
+      const captureLabel = aiReady ? createOrigLabel : "📥 Lấy trang sách về trước";
+      const captureTitle = aiReady
+        ? "Lấy trang của sách Kindle này rồi tạo EPUB Bản gốc."
+        : "Lấy trang sách về máy trước. Kết nối AI sau để tạo EPUB Bản gốc.";
+      origActionsHtml = `
+        <button type="button" class="btn btn-primary btn-sm ed-build-btn ed-capture-original-btn" data-mode="original" data-lang="vi" data-capture-original="1" title="${captureTitle}" ${isRunning || isAmazonLoginBusy() ? "disabled" : ""}>${captureLabel}</button>
+      `;
+    } else {
+      origActionsHtml = `
+        <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="original" data-lang="vi" data-force="0" title="Chụp hoặc tải trang sách trước." ${!hasPages || isRunning || !aiReady ? "disabled" : ""}>${createOrigLabel}</button>
+      `;
+    }
   }
 
   rows.push(`
@@ -495,7 +693,7 @@ function renderEditionsMatrix(b, isRunning) {
   `);
 
   // Translation rows (exclude detected source language)
-  const targetLangs = ["vi", "en", "ja"].filter((code) => code !== srcLang);
+  const targetLangs = Object.keys(LANG_META).filter((code) => code !== srcLang);
   for (const code of targetLangs) {
     const meta = LANG_META[code];
     const info = ed[code] || { ready: false, filename: "", size_kb: 0 };
@@ -513,20 +711,24 @@ function renderEditionsMatrix(b, isRunning) {
       actionsHtml = `
         <button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="${code}" title="Xem phần đã dịch xong">👁 Đọc thử</button>
         ${dlOld}
-        <button type="button" class="btn btn-primary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="0" title="Dịch tiếp các cụm còn lại, giữ nguyên phần đã dịch." ${!aiReady ? "disabled" : ""}>▶ Tiếp tục dịch</button>
-        <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="1" title="Dịch lại TỪ ĐẦU: toàn bộ bản dịch cũ (và bảng thuật ngữ) sẽ bị ghi đè, tốn thêm token." ${!aiReady ? "disabled" : ""}>↻ Dịch lại</button>
+        <button type="button" class="btn btn-primary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="0" data-legacy-resume="1" title="Dịch tiếp các cụm còn lại, giữ nguyên phần đã dịch." ${!aiReady ? "disabled" : ""}>▶ Tiếp tục dịch</button>
+        <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="1" title="Tạo phiên bản dịch mới từ đầu và giữ lại các bản cũ." ${!aiReady ? "disabled" : ""}>↻ Dịch lại</button>
       `;
+    } else if (info.ready && isUnsafeCapture) {
+      const dlUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(info.filename)}`;
+      stateHtml = `<span class="edition-state partial">⚠️ EPUB đang có được tạo trước khi xác minh đủ sách</span>`;
+      actionsHtml = `<a class="btn btn-secondary btn-sm" href="${dlUrl}" download>⬇️ Tải EPUB hiện có</a>`;
     } else if (info.ready && (!isAutopilot || !isPartialCapture)) {
       const dlUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(info.filename)}`;
       stateHtml = `<span class="edition-state ready">✅ Đã xong (${info.size_kb} KB)</span>`;
       actionsHtml = `
         <button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="${code}">👁 Đọc thử</button>
         <a class="btn btn-primary btn-sm" href="${dlUrl}" download>⬇️ Lưu .EPUB</a>
-        <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="1" title="Dịch lại TỪ ĐẦU: toàn bộ bản dịch cũ (và bảng thuật ngữ) sẽ bị ghi đè, tốn thêm token. Muốn dịch tiếp phần dở thì dùng nút ▶ Tiếp tục." ${!originalComplete || isRunning || !aiReady ? "disabled" : ""}>↻ Dịch lại</button>
+        <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="1" title="Tạo phiên bản dịch mới từ đầu và giữ lại các bản cũ." ${!originalComplete || isRunning || !aiReady ? "disabled" : ""}>↻ Dịch lại</button>
       `;
     } else {
-      if (isAutopilot && isPartialCapture) {
-        stateHtml = `<span class="edition-state">Cần lấy đủ trang bản gốc trước</span>`;
+      if (isUnsafeCapture) {
+        stateHtml = `<span class="edition-state">Cần xác minh/lấy đủ Bản gốc trước</span>`;
       } else if (!originalReady) {
         stateHtml = `<span class="edition-state">Cần tạo xong Bản gốc trước</span>`;
       } else {
@@ -539,6 +741,41 @@ function renderEditionsMatrix(b, isRunning) {
       `;
     }
 
+    const historyEntries = info.history || [];
+    const incompleteRun = (b.translation_runs || [])
+      .filter((run) => run.target_lang === code && ["stopped", "failed", "preview_ready"].includes(run.status))
+      .sort((a, c) => String(c.updated_at || "").localeCompare(String(a.updated_at || "")))[0];
+    if (incompleteRun && !isRunning) {
+      actionsHtml = `
+        <button type="button" class="btn btn-secondary btn-sm ed-resume-translation-btn" data-translation-id="${escapeHtml(incompleteRun.translation_id)}">▶ Tiếp tục lượt dịch</button>
+        ${actionsHtml}
+      `;
+    }
+    const historyHtml = historyEntries.length > 1
+      ? `
+        <details class="edition-history">
+          <summary>Lịch sử bản dịch (${historyEntries.length})</summary>
+          <div class="edition-history-list">
+            ${historyEntries.map((entry, index) => {
+              const stamp = typeof entry.updated_at === "number"
+                ? new Date(entry.updated_at * 1000).toLocaleString()
+                : new Date(entry.updated_at).toLocaleString();
+              const styleLabel = LANG_META[entry.style]?.label || entry.style || "";
+              const details = [entry.model, styleLabel].filter(Boolean).join(" · ");
+              const downloadUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(entry.filename)}`;
+              return `
+                <div class="edition-history-item">
+                  <span>Bản ${historyEntries.length - index} · ${stamp}${details ? `<br><span class="muted-text">${escapeHtml(details)}</span>` : ""}</span>
+                  <a class="btn btn-secondary btn-sm" href="${downloadUrl}" download>Tải EPUB</a>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </details>
+      `
+      : "";
+    if (historyHtml) stateHtml += historyHtml;
+
     rows.push(`
       <div class="edition-row">
         <div class="edition-info">
@@ -548,6 +785,9 @@ function renderEditionsMatrix(b, isRunning) {
         <div class="edition-actions">${actionsHtml}</div>
       </div>
     `);
+    if (translationPanelState?.bookId === b.book_id && translationPanelState.targetLang === code) {
+      rows.push(renderTranslationPanel(translationPanelState));
+    }
   }
 
   $("editionsMatrix").innerHTML = rows.join("");
@@ -556,19 +796,46 @@ function renderEditionsMatrix(b, isRunning) {
     btn.addEventListener("click", () => openReader(btn.dataset.rmode));
   });
   document.querySelectorAll(".ed-build-btn").forEach((btn) => {
-    btn.addEventListener("click", () =>
-      triggerProcessEdition(
-        btn.dataset.mode,
-        btn.dataset.lang,
-        btn.dataset.force === "1"
-      )
-    );
+    btn.addEventListener("click", () => {
+      if (btn.dataset.captureOriginal === "1") {
+        triggerCaptureAndBuildOriginal(b, btn.dataset.resumeCapture === "1");
+        return;
+      }
+      if (btn.dataset.mode === "original" || btn.dataset.legacyResume === "1") {
+        triggerProcessEdition(btn.dataset.mode, btn.dataset.lang, false);
+      } else if (translationAdvancedEnabled) {
+        openTranslationPanel(btn.dataset.lang, btn.dataset.force === "1");
+      } else {
+        triggerSimpleTranslation(btn.dataset.lang, btn.dataset.force === "1");
+      }
+    });
+  });
+
+  const panel = $("editionsMatrix").querySelector(".translation-panel");
+  if (panel && translationPanelState?.bookId === b.book_id) {
+    bindTranslationPanel(panel);
+    if (translationPanelState.previewData) {
+      renderTranslationPreview(translationPanelState.previewData);
+    }
+  }
+  document.querySelectorAll(".ed-resume-translation-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await api(
+          `/api/books/${encodeURIComponent(b.book_id)}/translations/${encodeURIComponent(btn.dataset.translationId)}/resume`,
+          { method: "POST" }
+        );
+        await refreshCurrentBook();
+      } catch (err) {
+        alert(err.message);
+      }
+    });
   });
 }
 
 async function triggerProcessEdition(mode, targetLang, forceTranslate = false) {
   if (!currentBookId) return;
-  if (forceTranslate && mode === "translated" && !confirm("Dịch lại từ đầu? Bản dịch cũ sẽ bị ghi đè.")) return;
+  if (forceTranslate && mode === "translated" && !confirm("Dịch lại từ đầu? Quá trình sẽ dùng token cho toàn bộ sách.")) return;
   const prov = $("detailProviderSelect").value;
   if (!isProviderReady(prov)) {
     updateMissingAiBanner();
@@ -587,6 +854,37 @@ async function triggerProcessEdition(mode, targetLang, forceTranslate = false) {
       })
     });
     await refreshCurrentBook();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+async function triggerCaptureAndBuildOriginal(book, resumeCapture = false) {
+  if (!book?.asin || isAmazonLoginBusy()) return;
+  if (!confirmDailySafetyIfNeeded(book.asin)) return;
+
+  const provider = $("detailProviderSelect").value;
+  try {
+    const res = await api("/api/autopilot/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        kindle_input: book.asin,
+        domain: book.domain || "read.amazon.co.jp",
+        direction: "auto",
+        mode: "original",
+        target_lang: "vi",
+        provider,
+        speed_profile: selectedSpeedProfile,
+        max_pages: 1000,
+        headless: false,
+        resume: resumeCapture,
+        capture_only: !isProviderReady(provider)
+      })
+    });
+    currentBookId = res.book_id;
+    switchView("detail");
+    await loadBooks(true);
   } catch (err) {
     alert(err.message);
   }
@@ -623,9 +921,16 @@ function renderReader() {
   if (previewData.is_partial_preview && previewData.active_mode !== "images") {
     notice.style.display = "block";
     notice.textContent = `⏳ Đang xem nội dung của ${previewData.processed_pages}/${previewData.page_count} trang đã xử lý xong.`;
-  } else if (previewData.capture_state === "partial" && previewData.active_mode === "images") {
+  } else if (
+    ["partial", "incomplete", "unverified"].includes(previewData.capture_state) &&
+    previewData.active_mode === "images"
+  ) {
     notice.style.display = "block";
-    notice.textContent = `⏸ Đang xem ${previewData.page_count} trang ảnh đã lấy về máy (chưa tới cuối sách).`;
+    notice.textContent = previewData.capture_state === "incomplete"
+      ? `⚠️ Đang xem ${previewData.page_count} trang ảnh; mục lục cho thấy thiếu chương đầu.`
+      : previewData.capture_state === "unverified"
+      ? `⚠️ Đang xem ${previewData.page_count} trang ảnh; chưa xác minh được điểm bắt đầu.`
+      : `⏸ Đang xem ${previewData.page_count} trang ảnh đã lấy về máy (chưa tới cuối sách).`;
   } else {
     notice.style.display = "none";
   }
@@ -634,7 +939,7 @@ function renderReader() {
   const avail = new Set(previewData.available_modes || []);
   document.querySelectorAll(".rmode-btn").forEach((btn) => {
     const m = btn.dataset.rmode;
-    if (m === "vi" || m === "en" || m === "ja") {
+    if (LANG_META[m]) {
       btn.style.display = avail.has(m) ? "inline-block" : "none";
     }
     btn.classList.toggle("active", m === previewData.active_mode);
@@ -925,8 +1230,53 @@ document.querySelectorAll(".speed-pill").forEach((btn) => {
 });
 
 $("autoProviderSelect").addEventListener("change", updateMissingAiBanner);
+$("autoProviderSelect").addEventListener("change", () => {
+  const provider = $("autoProviderSelect").value;
+  persistSettingsPreference({ provider }).catch(() => {
+    $("autoTranslationModelStatus").textContent = "Không lưu được lựa chọn provider.";
+  });
+  loadAutoTranslationModel();
+});
+$("autoTranslationModel").addEventListener("change", (event) => {
+  saveTranslationModelPreference(
+    $("autoProviderSelect").value,
+    event.currentTarget.value,
+    $("autoTranslationModelStatus")
+  );
+});
+$("refreshAutoTranslationModelsBtn").addEventListener("click", () => {
+  loadAutoTranslationModel(true);
+});
+$("autoTranslationAdvanced").addEventListener("change", syncNewBookWorkflowUI);
 $("detailProviderSelect").addEventListener("change", () => {
+  const provider = $("detailProviderSelect").value;
+  persistSettingsPreference({ translation_provider: provider }).catch(() => {
+    if (translationPanelState) {
+      translationPanelState.status = "Không lưu được provider đã chọn.";
+      syncTranslationPanelControls();
+    }
+  });
   updateMissingAiBanner();
+  if (currentBookDetail) {
+    if (translationPanelState && !translationPanelState.busy) {
+      translationPanelState.model = getConfiguredTranslationModel(provider);
+      invalidateTranslationPreview();
+    }
+    renderEditionsMatrix(
+      currentBookDetail,
+      currentBookDetail.latest_job?.status === "running"
+    );
+    if (translationPanelState && !translationPanelState.busy) loadTranslationPanelModels();
+  }
+});
+
+$("translationAdvancedToggle").addEventListener("change", (event) => {
+  if (translationPanelState?.busy || translationPanelState?.loadingModels) {
+    event.currentTarget.checked = true;
+    return;
+  }
+  translationAdvancedEnabled = event.currentTarget.checked;
+  if (!translationAdvancedEnabled) translationPanelState = null;
   if (currentBookDetail) {
     renderEditionsMatrix(
       currentBookDetail,
@@ -945,16 +1295,27 @@ $("libraryBookSelect").addEventListener("change", () => {
 });
 
 async function triggerAmazonLogin(domain) {
+  if (isAmazonLoginBusy() || amazonLibraryPending) return;
+  amazonLoginPending = true;
+  amazonLoginError = "";
+  renderAmazonLoginState();
   try {
     const job = await api("/api/amazon/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ domain })
     });
-    $("autoLoginHint").textContent =
-      job.message || "Hãy đăng nhập trên cửa sổ Chrome vừa mở...";
+    amazonLoginAttemptId = job.job_id;
+    if (amazonStatus?.auth_job?.job_id !== job.job_id) {
+      amazonStatusRevision++;
+      amazonStatus = { ...amazonStatus, auth_job: job };
+    }
   } catch (err) {
-    alert(err.message);
+    amazonLoginError = err.message;
+  } finally {
+    amazonLoginPending = false;
+    renderAmazonLoginState();
+    await loadAmazonStatus();
   }
 }
 
@@ -967,11 +1328,36 @@ $("setLoginAmazonJpBtn").addEventListener("click", () =>
 $("setLoginAmazonComBtn").addEventListener("click", () =>
   triggerAmazonLogin("read.amazon.com")
 );
+$("retryAmazonLoginBtn").addEventListener("click", () => {
+  const domain = amazonStatus?.auth_job?.request?.domain;
+  if (domain) triggerAmazonLogin(domain);
+});
+
+async function stopAmazonLogin() {
+  if (amazonStopPending || amazonStatus?.auth_job?.status !== "running") return;
+  amazonStopPending = true;
+  amazonLoginError = "";
+  renderAmazonLoginState();
+  try {
+    await api("/api/amazon/login/stop", { method: "POST" });
+  } catch (err) {
+    amazonLoginError = err.message;
+  } finally {
+    await loadAmazonStatus();
+    amazonStopPending = false;
+    renderAmazonLoginState();
+  }
+}
+
+$("stopAmazonLoginBtn").addEventListener("click", stopAmazonLogin);
+$("setStopAmazonLoginBtn").addEventListener("click", stopAmazonLogin);
 
 $("amazonLibraryBtn").addEventListener("click", async () => {
+  if (isAmazonLoginBusy() || amazonLibraryPending) return;
   const domain = $("autoDomainSelect").value;
   const btn = $("amazonLibraryBtn");
-  btn.disabled = true;
+  amazonLibraryPending = true;
+  renderAmazonLoginState();
   btn.textContent = "⏳ Đang quét...";
   try {
     const res = await api("/api/amazon/library", {
@@ -983,14 +1369,20 @@ $("amazonLibraryBtn").addEventListener("click", async () => {
     $("autoLoginHint").textContent = `Đã tìm thấy ${(res.books || []).length} sách trên ${domain}.`;
     await loadAmazonStatus();
   } catch (err) {
+    if (isAmazonSessionError(err.message)) {
+      amazonLoginRequired = true;
+      renderAmazonLoginState();
+    }
     alert(err.message);
   } finally {
-    btn.disabled = false;
+    amazonLibraryPending = false;
     btn.textContent = "🔄 Quét kệ sách";
+    renderAmazonLoginState();
   }
 });
 
 $("autoRunBtn").addEventListener("click", async () => {
+  if (isAmazonLoginBusy()) return;
   const kindleInput = $("autoKindleInput").value.trim();
   if (!kindleInput) {
     alert("Hãy dán link sách Kindle hoặc nhập mã ASIN (10 ký tự).");
@@ -1016,6 +1408,14 @@ $("autoRunBtn").addEventListener("click", async () => {
         mode,
         target_lang: targetLang,
         provider: prov,
+        translate_model: $("autoTranslationAdvanced").checked
+          ? $("autoTranslationModel").value || null
+          : null,
+        translation_style: $("autoTranslationAdvanced").checked
+          ? $("autoTranslationStyle").value
+          : "auto",
+        translation_preview_first:
+          $("autoTranslationAdvanced").checked && $("autoTranslationPreview").checked,
         max_pages: Number($("autoMaxPages").value) || 1000,
         speed_profile: selectedSpeedProfile,
         headless: $("autoHeadlessCheck").checked,
@@ -1074,10 +1474,34 @@ $("deleteBookBtn").addEventListener("click", async () => {
 $("openReaderBtn").addEventListener("click", () => openReader("auto"));
 $("livePreviewWhileRunningBtn").addEventListener("click", () => openReader("auto"));
 $("partialViewImagesBtn").addEventListener("click", () => openReader("images"));
+$("retryDetailLoadBtn").addEventListener("click", async () => {
+  const button = $("retryDetailLoadBtn");
+  button.disabled = true;
+  try {
+    await refreshCurrentBook();
+  } catch (_) {
+    // The detail error panel already shows the connection failure and retry action.
+  } finally {
+    button.disabled = false;
+  }
+});
+$("reviewTranslationPreviewBtn").addEventListener("click", async () => {
+  const job = currentBookDetail?.latest_job;
+  const preview = job?.result?.translation_preview;
+  if (!preview) return;
+  $("detailProviderSelect").value = preview.provider;
+  updateMissingAiBanner();
+  renderEditionsMatrix(currentBookDetail, currentBookDetail.latest_job?.status === "running");
+  await openTranslationPanel(
+    currentBookDetail.latest_job.request?.target_lang || "vi",
+    false,
+    { preview, translationId: job.result.translation_id }
+  );
+});
 
 $("resumeCaptureBtn").addEventListener("click", async () => {
   const b = currentBookDetail;
-  if (!b) return;
+  if (!b || (b.asin && isAmazonLoginBusy())) return;
   const prov = $("detailProviderSelect").value;
   const captureOnly = !isProviderReady(prov);
   try {
@@ -1307,17 +1731,475 @@ $("imgPageSelect").addEventListener("change", () => {
   renderReaderImages();
 });
 
+async function loadSubscriptionModelOptions(provider, select, savedModel, forceRefresh = false, statusElement = null) {
+  if (statusElement) statusElement.textContent = "Đang tải danh sách model...";
+  try {
+    const refresh = forceRefresh ? "&refresh=true" : "";
+    const response = await api(
+      `/api/providers/models?provider=${encodeURIComponent(provider)}${refresh}`
+    );
+    const models = response.models || [];
+    translationModelCatalog[provider] = models;
+    const saved = String(savedModel || "").trim();
+    const orderedModels = [...models].sort((left, right) => {
+      const leftDefault = left.default === true || left.default === "true";
+      const rightDefault = right.default === true || right.default === "true";
+      return Number(rightDefault) - Number(leftDefault);
+    });
+    const visibleModels = orderedModels.slice(0, 10);
+    const exists = visibleModels.some((model) => model.id === saved);
+    select.replaceChildren();
+    if (saved && !exists) {
+      const savedModelEntry = models.find((model) => model.id === saved);
+      select.add(new Option(
+        savedModelEntry
+          ? `Model đã lưu · ${savedModelEntry.name}`
+          : `Model đã lưu không còn trong danh sách · ${saved}`,
+        saved
+      ));
+    }
+    for (const model of visibleModels) {
+      select.add(new Option(model.name, model.id));
+    }
+    const defaultModel = visibleModels.find((model) => model.default === true || model.default === "true")?.id || "";
+    select.value = saved || defaultModel || models[0]?.id || "";
+    if (statusElement) {
+      statusElement.textContent = models.length > 10
+        ? `${visibleModels.length} model đầu · ${models.length} model có sẵn`
+        : models.length
+        ? `${models.length} model có sẵn`
+        : "Không có model";
+    }
+    return models;
+  } catch (err) {
+    const saved = String(savedModel || "").trim();
+    select.replaceChildren(
+      new Option(saved ? `Model đã lưu · ${saved}` : "Không tải được model", saved)
+    );
+    if (statusElement) statusElement.textContent = "Không tải được · bấm Tải lại để thử lại";
+    throw err;
+  }
+}
+
+function getConfiguredTranslationModel(provider) {
+  if (provider === "gemini_sub") return settingsData?.gemini_sub_model || "gemini-4-hydrogen-low";
+  if (provider === "chatgpt_sub") return settingsData?.chatgpt_sub_model || "";
+  if (provider === "openai") return settingsData?.openai_translate_model || "gpt-6-luna";
+  return settingsData?.gemini_translate_model || "gemini-3-flash-preview";
+}
+
+function translationModelSettingKey(provider) {
+  return {
+    gemini_sub: "gemini_sub_model",
+    chatgpt_sub: "chatgpt_sub_model",
+    openai: "openai_translate_model",
+    gemini: "gemini_translate_model"
+  }[provider];
+}
+
+async function persistSettingsPreference(updates) {
+  const saved = await api("/api/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(updates)
+  });
+  settingsData = { ...settingsData, ...saved };
+}
+
+async function saveTranslationModelPreference(provider, model, statusElement = null) {
+  const settingKey = translationModelSettingKey(provider);
+  if (!settingKey || !model) return;
+  if (statusElement) statusElement.textContent = "Đang lưu lựa chọn model...";
+  try {
+    await persistSettingsPreference({ [settingKey]: model });
+    const available = translationModelCatalog[provider]?.length || 0;
+    const countStatus = available > 10
+      ? `10 model đầu · ${available} model có sẵn`
+      : available
+      ? `${available} model có sẵn`
+      : "";
+    if (statusElement) {
+      statusElement.textContent = [countStatus, "Đã lưu"].filter(Boolean).join(" · ");
+    }
+  } catch (_) {
+    if (statusElement) statusElement.textContent = "Đã chọn model nhưng không lưu được. Hãy thử lại.";
+  }
+}
+
+async function loadAutoTranslationModel(forceRefresh = false) {
+  const provider = $("autoProviderSelect").value;
+  const select = $("autoTranslationModel");
+  const status = $("autoTranslationModelStatus");
+  const refreshButton = $("refreshAutoTranslationModelsBtn");
+  if (provider === "gemini_sub" || provider === "chatgpt_sub") {
+    refreshButton.hidden = false;
+    refreshButton.disabled = true;
+    select.disabled = true;
+    try {
+      await loadSubscriptionModelOptions(
+        provider,
+        select,
+        getConfiguredTranslationModel(provider),
+        forceRefresh,
+        status
+      );
+    } catch (_) {
+    } finally {
+      refreshButton.disabled = false;
+      select.disabled = false;
+    }
+  } else {
+    refreshButton.hidden = true;
+    const configured = getConfiguredTranslationModel(provider);
+    select.replaceChildren(new Option(configured, configured));
+    status.textContent = "Đang dùng model đã cài đặt.";
+  }
+}
+
+async function waitForJob(jobId, progressElement) {
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+    progressElement.hidden = false;
+    progressElement.textContent = job.message || "Đang xử lý...";
+    if (job.status === "running") continue;
+    if (job.status !== "completed") {
+      throw new Error(job.error || job.message || "Tiến trình thất bại.");
+    }
+    return job;
+  }
+}
+
+async function triggerSimpleTranslation(targetLang, forceTranslate = false) {
+  if (!currentBookId) return;
+  if (forceTranslate && !confirm("Dịch lại từ đầu? Quá trình sẽ dùng token cho toàn bộ sách.")) return;
+  const provider = $("detailProviderSelect").value;
+  if (!isProviderReady(provider)) {
+    updateMissingAiBanner();
+    alert("Vui lòng đăng nhập Gemini / ChatGPT hoặc nhập API Key trước.");
+    return;
+  }
+  try {
+    await api("/api/books/" + encodeURIComponent(currentBookId) + "/translations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target_lang: targetLang,
+        provider,
+        translate_model: null,
+        translation_style: "auto",
+        force_translate: forceTranslate
+      })
+    });
+    await refreshCurrentBook();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+function renderTranslationPanel(state) {
+  const provider = $("detailProviderSelect").value;
+  const configured = getConfiguredTranslationModel(provider);
+  const models = translationModelCatalog[provider] || [];
+  const orderedModels = [...models].sort((left, right) => {
+    const leftDefault = left.default === true || left.default === "true";
+    const rightDefault = right.default === true || right.default === "true";
+    return Number(rightDefault) - Number(leftDefault);
+  });
+  const visibleModels = orderedModels.slice(0, 10);
+  const selectedModel = state.model || configured || "";
+  const options = [];
+  if (selectedModel && !visibleModels.some((model) => model.id === selectedModel)) {
+    const savedModel = models.find((model) => model.id === selectedModel);
+    const label = savedModel ? `Model đã lưu · ${savedModel.name}` : selectedModel;
+    options.push("<option value=\"" + escapeHtml(selectedModel) + "\" selected>" + escapeHtml(label) + "</option>");
+  }
+  for (const model of visibleModels) {
+    options.push("<option value=\"" + escapeHtml(model.id) + "\" " +
+      (model.id === selectedModel ? "selected" : "") + ">" + escapeHtml(model.name) + "</option>");
+  }
+  if (!options.length) {
+    options.push("<option value=\"" + escapeHtml(configured) + "\" selected>" +
+      escapeHtml(configured || "Mặc định của provider") + "</option>");
+  }
+  const styles = [["auto", "Tự động theo nội dung sách"], ["natural", "Tự nhiên"],
+    ["novel", "Tiểu thuyết"], ["technical", "Khoa học / kỹ thuật"], ["guide", "Giáo trình / hướng dẫn"]];
+  const language = LANG_META[state.targetLang]?.label || state.targetLang;
+  const canRefreshModels = provider === "gemini_sub" || provider === "chatgpt_sub";
+  return "<section class=\"translation-panel\" aria-label=\"Cài đặt dịch nâng cao\">" +
+    "<div class=\"translation-panel-head\"><div><strong>⚙️ Cài đặt dịch · " + escapeHtml(language) +
+    "</strong><p class=\"muted-text\">Chọn model và phong cách; có thể dịch thử trước khi dịch toàn bộ sách.</p></div>" +
+    "<button type=\"button\" class=\"btn btn-secondary btn-sm\" data-translation-action=\"close\" " +
+    (state.busy ? "disabled" : "") + ">Thu gọn</button></div>" +
+    "<div class=\"translation-panel-fields\"><div class=\"translation-model-field\"><label for=\"translationModel\">Model dịch</label>" +
+    "<select id=\"translationModel\" " + (state.loadingModels ? "disabled" : "") + ">" +
+    options.join("") + "</select><div class=\"translation-model-footer\"><small id=\"translationModelStatus\" role=\"status\">" +
+    escapeHtml(state.modelStatus || "") + "</small>" +
+    (canRefreshModels ? "<button id=\"refreshTranslationModelsBtn\" type=\"button\" class=\"btn btn-secondary btn-sm\" " +
+      "aria-label=\"Tải lại danh sách model\" " + (state.loadingModels ? "disabled" : "") + ">↻ Tải lại</button>" : "") +
+    "</div></div><label>Phong cách<select id=\"translationStyle\">" +
+    styles.map(([value, label]) => "<option value=\"" + value + "\" " +
+      (state.style === value ? "selected" : "") + ">" + label + "</option>").join("") +
+    "</select></label><label class=\"translation-advanced-check\"><input id=\"translationPreviewFirst\" " +
+    "type=\"checkbox\" " + (state.previewFirst ? "checked" : "") +
+    " /> Dịch thử trước khi dịch cả sách</label></div>" +
+    "<section id=\"translationPanelPreview\" class=\"translation-panel-preview\" " +
+    (state.hasPreview ? "" : "hidden") + " aria-live=\"polite\"><h4 id=\"translationPanelPreviewHeading\">Dịch thử</h4>" +
+    "<div id=\"translationPanelPreviewBlocks\" class=\"translation-panel-preview-blocks\"></div></section>" +
+    "<p id=\"translationPanelStatus\" class=\"muted-text translation-panel-status\" role=\"status\" " +
+    (state.status ? "" : "hidden") + ">" + escapeHtml(state.status || "") + "</p>" +
+    "<div class=\"translation-panel-footer\"><button type=\"button\" class=\"btn btn-secondary btn-sm\" " +
+    "data-translation-action=\"close\" " + (state.busy ? "disabled" : "") + ">Hủy</button>" +
+    "<button id=\"startTranslationBtn\" type=\"button\" class=\"btn btn-primary btn-sm\" " +
+    (state.busy || state.loadingModels ? "disabled" : "") + ">" +
+    (state.hasPreview ? "Dịch cả sách" : state.previewFirst ? "Dịch thử" : state.force ? "Dịch lại" : "Dịch") +
+    "</button></div></section>";
+}
+
+function bindTranslationPanel(panel) {
+  panel.querySelectorAll("[data-translation-action=\"close\"]").forEach((button) =>
+    button.addEventListener("click", closeTranslationPanel));
+  panel.querySelector("#startTranslationBtn")?.addEventListener("click", submitBookTranslation);
+  panel.querySelector("#refreshTranslationModelsBtn")?.addEventListener("click", () => {
+    loadTranslationPanelModels(true);
+  });
+  panel.querySelector("#translationModel")?.addEventListener("change", (event) => {
+    if (!translationPanelState) return;
+    translationPanelState.model = event.currentTarget.value;
+    invalidateTranslationPreview();
+    syncTranslationPanelControls();
+    saveTranslationModelPreference(
+      $("detailProviderSelect").value,
+      event.currentTarget.value,
+      panel.querySelector("#translationModelStatus")
+    );
+  });
+  panel.querySelector("#translationStyle")?.addEventListener("change", (event) => {
+    if (!translationPanelState) return;
+    translationPanelState.style = event.currentTarget.value;
+    invalidateTranslationPreview();
+    syncTranslationPanelControls();
+  });
+  panel.querySelector("#translationPreviewFirst")?.addEventListener("change", (event) => {
+    if (!translationPanelState) return;
+    translationPanelState.previewFirst = event.currentTarget.checked;
+    syncTranslationPanelControls();
+  });
+}
+
+function renderCurrentEditionsMatrix() {
+  if (currentBookDetail) {
+    renderEditionsMatrix(currentBookDetail, currentBookDetail.latest_job?.status === "running");
+  }
+}
+
+function closeTranslationPanel() {
+  if (translationPanelState?.busy || translationPanelState?.loadingModels) return;
+  translationPanelState = null;
+  renderCurrentEditionsMatrix();
+}
+
+function invalidateTranslationPreview() {
+  if (!translationPanelState) return;
+  translationPanelState.hasPreview = false;
+  translationPanelState.previewData = null;
+  translationPanelState.translationId = null;
+  translationPanelState.resolvedStyle = null;
+  translationPanelState.status = "";
+  const preview = $("translationPanelPreview");
+  if (preview) preview.hidden = true;
+  $("translationPanelPreviewBlocks")?.replaceChildren();
+}
+
+function syncTranslationPanelControls() {
+  const state = translationPanelState;
+  if (!state) return;
+  const button = $("startTranslationBtn");
+  if (button) {
+    button.textContent = state.hasPreview ? "Dịch cả sách" :
+      state.previewFirst ? "Dịch thử" : state.force ? "Dịch lại" : "Dịch";
+    button.disabled = Boolean(state.busy || state.loadingModels);
+  }
+  const status = $("translationPanelStatus");
+  if (status) {
+    status.textContent = state.status || "";
+    status.hidden = !state.status;
+  }
+  const locked = Boolean(state.busy || state.loadingModels);
+  $("translationAdvancedToggle").disabled = locked;
+  $("detailProviderSelect").disabled = locked;
+  const modelSelect = $("translationModel");
+  if (modelSelect) modelSelect.disabled = locked;
+  const refreshButton = $("refreshTranslationModelsBtn");
+  if (refreshButton) refreshButton.disabled = locked;
+}
+
+async function loadTranslationPanelModels(forceRefresh = false) {
+  const state = translationPanelState;
+  if (!state) return;
+  const provider = $("detailProviderSelect").value;
+  const select = $("translationModel");
+  const status = $("translationModelStatus");
+  if (!select) return;
+  state.loadingModels = true;
+  state.modelStatus = "Đang tải danh sách model...";
+  syncTranslationPanelControls();
+  try {
+    if (provider === "gemini_sub" || provider === "chatgpt_sub") {
+      await loadSubscriptionModelOptions(provider, select,
+        state.model || getConfiguredTranslationModel(provider), forceRefresh, status);
+    } else {
+      const configured = getConfiguredTranslationModel(provider);
+      select.replaceChildren(new Option(configured, configured));
+      select.value = configured;
+      if (status) status.textContent = "Đang dùng model đã cài đặt.";
+    }
+    if (translationPanelState !== state) return;
+    state.model = select.value;
+    state.modelStatus = status?.textContent || "";
+  } catch (_) {
+    if (translationPanelState !== state) return;
+    state.model = select.value;
+    state.modelStatus = status?.textContent || "Không tải được danh sách model.";
+  } finally {
+    if (translationPanelState === state) {
+      state.loadingModels = false;
+      renderCurrentEditionsMatrix();
+      if (state.previewData) renderTranslationPreview(state.previewData);
+      syncTranslationPanelControls();
+    }
+  }
+}
+
+async function openTranslationPanel(targetLang = "vi", forceTranslate = false, previewContext = null) {
+  if (!currentBookDetail || !currentBookId) return;
+  translationAdvancedEnabled = true;
+  $("translationAdvancedToggle").checked = true;
+  const provider = $("detailProviderSelect").value;
+  const preview = previewContext?.preview || null;
+  translationPanelState = {
+    bookId: currentBookId,
+    targetLang,
+    force: forceTranslate,
+    model: preview?.model || getConfiguredTranslationModel(provider),
+    style: preview?.translation_style || "auto",
+    previewFirst: Boolean(preview),
+    translationId: previewContext?.translationId || null,
+    resolvedStyle: preview?.resolved_translation_style || null,
+    hasPreview: Boolean(preview),
+    previewData: preview,
+    status: "",
+    modelStatus: "Đang tải danh sách model...",
+    busy: false,
+    loadingModels: true
+  };
+  renderCurrentEditionsMatrix();
+  await loadTranslationPanelModels();
+  if (translationPanelState?.bookId === currentBookId) $("translationModel")?.focus();
+}
+
+function renderTranslationPreview(preview) {
+  const translatedById = new Map((preview.translated_blocks || []).map((block) => [block.id, block]));
+  const wrapper = $("translationPanelPreviewBlocks");
+  if (!wrapper) {
+    if (translationPanelState) translationPanelState.previewData = preview;
+    return;
+  }
+  wrapper.replaceChildren();
+  for (const source of preview.source_blocks || []) {
+    const translated = translatedById.get(source.id);
+    const block = document.createElement("div");
+    block.className = "translation-preview-block";
+    const sourceTitle = document.createElement("strong");
+    sourceTitle.textContent = "Nguyên văn";
+    const sourceText = document.createElement("p");
+    sourceText.textContent = source.text || (source.table_rows || []).map((row) => row.join(" | ")).join("\n");
+    const translatedTitle = document.createElement("strong");
+    translatedTitle.textContent = "Bản dịch";
+    const translatedText = document.createElement("p");
+    translatedText.textContent = translated?.text || (translated?.table_rows || []).map((row) => row.join(" | ")).join("\n");
+    block.append(sourceTitle, sourceText, translatedTitle, translatedText);
+    wrapper.append(block);
+  }
+  const labels = { natural: "Tự nhiên", novel: "Tiểu thuyết", technical: "Khoa học / kỹ thuật",
+    guide: "Giáo trình / hướng dẫn" };
+  const styleLabel = labels[preview.resolved_translation_style] || preview.resolved_translation_style;
+  $("translationPanelPreviewHeading").textContent = "Dịch thử · Phong cách: " + styleLabel;
+  $("translationPanelPreview").hidden = false;
+  if (translationPanelState) {
+    translationPanelState.previewData = preview;
+    translationPanelState.hasPreview = true;
+    translationPanelState.resolvedStyle = preview.resolved_translation_style;
+  }
+  syncTranslationPanelControls();
+}
+
+async function submitBookTranslation() {
+  const state = translationPanelState;
+  if (!state || state.bookId !== currentBookId || !currentBookId || state.busy || state.loadingModels) return;
+  if (state.force && !state.confirmed &&
+      !confirm("Dịch lại từ đầu? Quá trình sẽ dùng token cho toàn bộ sách.")) return;
+  state.confirmed = true;
+  const previewMode = state.previewFirst && !state.hasPreview;
+  const provider = $("detailProviderSelect").value;
+  if (!isProviderReady(provider)) {
+    updateMissingAiBanner();
+    state.status = "Hãy đăng nhập provider hoặc nhập API Key trước.";
+    syncTranslationPanelControls();
+    return;
+  }
+  const request = {
+    target_lang: state.targetLang,
+    provider,
+    translate_model: state.model || null,
+    translation_style: state.style || "auto",
+    resolved_translation_style: previewMode ? null : state.resolvedStyle,
+    force_translate: state.force,
+    translation_id: state.translationId
+  };
+  state.busy = true;
+  state.status = previewMode ? "Đang chuẩn bị bản dịch thử..." : "Đang dịch sách...";
+  syncTranslationPanelControls();
+  try {
+    const endpoint = previewMode ? "translation-preview" : "translations";
+    const job = await api("/api/books/" + encodeURIComponent(currentBookId) + "/" + endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request)
+    });
+    state.translationId = job.request?.translation_id || request.translation_id;
+    const completed = await waitForJob(job.job_id, $("translationPanelStatus"));
+    if (previewMode) {
+      state.busy = false;
+      state.translationId = completed.result.translation_id;
+      renderTranslationPreview(completed.result.translation_preview);
+      state.status = "Xem bản thử rồi chọn “Dịch cả sách” để tiếp tục.";
+      syncTranslationPanelControls();
+      return;
+    }
+    translationPanelState = null;
+    await refreshCurrentBook();
+  } catch (err) {
+    if (translationPanelState === state) {
+      state.busy = false;
+      state.status = err.message;
+      renderCurrentEditionsMatrix();
+      syncTranslationPanelControls();
+    }
+  } finally {
+    if (translationPanelState === state) {
+      state.busy = false;
+      syncTranslationPanelControls();
+    }
+  }
+}
+
 // Settings & Quick Status Chips
 async function openSettingsModal() {
   await loadSettings();
   await loadAmazonStatus();
   $("setProvider").value = settingsData.provider || "gemini_sub";
   $("setOcrWorkers").value = settingsData.ocr_workers || 6;
-  $("setGeminiSubModel").value = settingsData.gemini_sub_model || "gemini-4-hydrogen-low";
-  $("setChatgptSubModel").value = settingsData.chatgpt_sub_model || "";
-  $("setAmazonStatus").textContent = amazonStatus?.has_profile
-    ? "✅ Đã có phiên đăng nhập Amazon"
-    : "⚠️ Chưa đăng nhập Amazon";
   $("setGeminiSubStatus").textContent = settingsData.has_gemini_sub
     ? "✅ Sẵn sàng"
     : "❌ Chưa thấy agy CLI";
@@ -1332,6 +2214,22 @@ async function openSettingsModal() {
   $("setGeminiOcrModel").value = settingsData.gemini_ocr_model || "gemini-3-flash-preview";
   $("setGeminiTranslateModel").value = settingsData.gemini_translate_model || "gemini-3-flash-preview";
   $("settingsModal").style.display = "flex";
+  await Promise.allSettled([
+    loadSubscriptionModelOptions(
+      "gemini_sub",
+      $("setGeminiSubModel"),
+      settingsData.gemini_sub_model || "gemini-4-hydrogen-low",
+      false,
+      $("setGeminiModelStatus")
+    ),
+    loadSubscriptionModelOptions(
+      "chatgpt_sub",
+      $("setChatgptSubModel"),
+      settingsData.chatgpt_sub_model || "",
+      false,
+      $("setChatgptModelStatus")
+    )
+  ]);
 }
 
 $("openSettingsBtn").addEventListener("click", openSettingsModal);
@@ -1342,6 +2240,24 @@ $("quickAmazonBtn").addEventListener("click", () => {
   $("shelfPanel").style.display = "flex";
 });
 $("cancelSettingsBtn").addEventListener("click", () => ($("settingsModal").style.display = "none"));
+$("refreshGeminiModelsBtn").addEventListener("click", async () => {
+  await loadSubscriptionModelOptions(
+    "gemini_sub",
+    $("setGeminiSubModel"),
+    $("setGeminiSubModel").value,
+    true,
+    $("setGeminiModelStatus")
+  ).catch(() => {});
+});
+$("refreshChatgptModelsBtn").addEventListener("click", async () => {
+  await loadSubscriptionModelOptions(
+    "chatgpt_sub",
+    $("setChatgptSubModel"),
+    $("setChatgptSubModel").value,
+    true,
+    $("setChatgptModelStatus")
+  ).catch(() => {});
+});
 
 async function triggerSubLogin(provider) {
   try {
@@ -1413,6 +2329,7 @@ async function pollLoop() {
 (async function bootstrap() {
   await loadEnvironmentLabel();
   await loadSettings();
+  await loadAutoTranslationModel();
   await loadAmazonStatus();
   await loadBooks(true);
   switchView("new");

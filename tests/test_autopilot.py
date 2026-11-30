@@ -4,14 +4,18 @@ import json
 import tarfile
 import time
 import zipfile
+from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
+from kindle_export import autopilot_web
 from kindle_export.autopilot_web import (
     extract_render_tar_metadata,
     normalize_kindle_authors,
@@ -29,6 +33,101 @@ def _sample_png_bytes(label: str) -> bytes:
     buf = BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
+
+
+@pytest.mark.parametrize("outcome", ["completed", "closed", "cancelled"])
+def test_amazon_login_processes_browser_events(tmp_path: Path, monkeypatch, outcome: str) -> None:
+    stop_event = Event()
+
+    class FakePage:
+        url = "https://www.amazon.co.jp/ap/signin"
+        closed = False
+
+        def goto(self, *args, **kwargs):
+            pass
+
+        def is_closed(self):
+            return self.closed
+
+        def wait_for_timeout(self, ms):
+            if outcome == "closed":
+                self.closed = True
+                raise RuntimeError("Page closed during wait")
+            if outcome == "cancelled":
+                stop_event.set()
+            else:
+                self.url = "https://read.amazon.co.jp/kindle-library"
+
+    def unexpected_sleep(seconds):
+        pytest.fail("Login must wait through Patchright to process browser events")
+
+    context_closed = Event()
+    context = SimpleNamespace(pages=[FakePage()], close=context_closed.set)
+    chromium = SimpleNamespace(launch_persistent_context=lambda **kwargs: context)
+    monkeypatch.setattr(autopilot_web, "CHROME_PROFILE_DIR", tmp_path / "profile")
+    monkeypatch.setattr(
+        autopilot_web, "_get_sync_playwright", lambda: lambda: nullcontext(SimpleNamespace(chromium=chromium))
+    )
+    monkeypatch.setattr(
+        autopilot_web, "time", SimpleNamespace(monotonic=time.monotonic, sleep=unexpected_sleep)
+    )
+
+    result = autopilot_web.open_amazon_login(timeout_sec=1, stop_event=stop_event)
+
+    assert result["authenticated"] is (outcome == "completed")
+    assert bool(result.get("stopped")) is (outcome != "completed")
+    assert context_closed.is_set()
+    assert not autopilot_web._browser_profile_lock.locked()
+
+
+def test_amazon_login_blocks_capture_and_library_until_cleanup(monkeypatch) -> None:
+    import kindle_export.server as server
+    from kindle_export.jobs import JobManager
+
+    monkeypatch.setattr(server, "job_manager", JobManager())
+    cleanup_started = Event()
+    finish_cleanup = Event()
+
+    def fake_login(*, stop_event, **kwargs):
+        assert stop_event.wait(5)
+        cleanup_started.set()
+        assert finish_cleanup.wait(5)
+        return {"authenticated": False, "stopped": True}
+
+    def unexpected_book(**kwargs):
+        pytest.fail("A request blocked by Amazon login must not create a book")
+
+    monkeypatch.setattr(server, "open_amazon_login", fake_login)
+    monkeypatch.setattr(server, "get_or_create_book", unexpected_book)
+    monkeypatch.setattr(server, "sync_kindle_library", lambda **kwargs: [])
+
+    with TestClient(app) as client:
+        login = client.post("/api/amazon/login", json={"domain": "read.amazon.co.jp"})
+        assert login.status_code == 200
+        try:
+            assert client.post("/api/amazon/login", json={}).status_code == 409
+            capture = client.post("/api/autopilot/run", json={"kindle_input": "B0FP1S3SS3"})
+            assert capture.status_code == 409
+            assert "đăng nhập Amazon" in capture.json()["detail"]
+            assert client.post("/api/amazon/library", json={}).status_code == 409
+
+            assert client.post("/api/amazon/login/stop").json() == {"stopped": True}
+            assert cleanup_started.wait(2)
+            job = client.get("/api/amazon/status").json()["auth_job"]
+            assert job["status"] == "running" and job["stop_requested"] is True
+            assert client.post("/api/amazon/library", json={}).status_code == 409
+        finally:
+            client.post("/api/amazon/login/stop")
+            finish_cleanup.set()
+
+        for _ in range(100):
+            job = client.get("/api/amazon/status").json()["auth_job"]
+            if job["status"] != "running":
+                break
+            time.sleep(0.01)
+        assert job["status"] == "stopped", job
+        assert client.post("/api/amazon/library", json={}).status_code == 200
+        assert client.post("/api/amazon/login/stop").json() == {"stopped": False}
 
 
 def test_parse_kindle_target_variants() -> None:
@@ -96,6 +195,54 @@ def test_extract_render_tar_metadata() -> None:
     assert len(parsed["toc"]) == 1
 
 
+def test_rewind_to_cover_does_not_turn_pages_just_because_previous_button_exists(
+    monkeypatch,
+) -> None:
+    previous_turns = []
+
+    class FakeLocator:
+        def __init__(self, name: str):
+            self.name = name
+            self.first = self
+
+        def count(self):
+            return 1
+
+        def click(self, **kwargs):
+            if "Previous page" in self.name:
+                previous_turns.append("previous")
+
+        def wait_for(self, **kwargs):
+            pass
+
+    class FakePage:
+        mouse = SimpleNamespace(move=lambda *args: None)
+
+        def locator(self, selector: str):
+            return FakeLocator(selector)
+
+        def wait_for_timeout(self, _ms: int):
+            pass
+
+    monkeypatch.setattr(autopilot_web, "_close_any_open_menus", lambda _page: None)
+    monkeypatch.setattr(
+        autopilot_web,
+        "_detect_live_reading_direction",
+        lambda *_args: "left",
+    )
+
+    direction, verified = autopilot_web._rewind_to_book_beginning(
+        FakePage(),
+        "#reader-image",
+        "left",
+        {"toc": [{"label": "表紙", "tocPositionId": 0}]},
+    )
+
+    assert direction == "left"
+    assert verified is True
+    assert previous_turns == []
+
+
 def test_autopilot_api_end_to_end_mocked(tmp_path: Path, monkeypatch) -> None:
     import kindle_export.config as cfg
     import kindle_export.server as srv
@@ -118,7 +265,11 @@ def test_autopilot_api_end_to_end_mocked(tmp_path: Path, monkeypatch) -> None:
                 "lang": "ja",
             },
         )
-        return {"stopped": False, "saved_pages": 2, "total_pages": 2}
+        meta = workspace.load_metadata()
+        meta.capture_complete = True
+        meta.capture_start_verified = True
+        workspace.save_metadata(meta)
+        return {"stopped": False, "reached_end": True, "start_verified": True, "saved_pages": 2, "total_pages": 2}
 
     def _fake_ocr(workspace: BookWorkspace, settings, **kwargs):
         from kindle_export.ocr_pipeline import merge_pages_into_document

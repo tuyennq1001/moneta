@@ -316,6 +316,9 @@ def open_amazon_login(
     stop_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
 ) -> dict[str, Any]:
+    stopped = {"authenticated": False, "stopped": True, "domain": domain}
+    if stop_event and stop_event.is_set():
+        return stopped
     _acquire_browser_lock()
     try:
         CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
@@ -342,42 +345,40 @@ def open_amazon_login(
                     "--disable-features=PasswordAutosave,MacAppCodeSignClone",
                 ],
             )
+            page = None
             try:
+                if stop_event and stop_event.is_set():
+                    return stopped
                 page = context.pages[0] if context.pages else context.new_page()
                 page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
 
                 deadline = time.monotonic() + timeout_sec
                 while time.monotonic() < deadline:
-                    if stop_event and stop_event.is_set():
-                        return {"authenticated": False, "stopped": True, "domain": domain}
+                    if (stop_event and stop_event.is_set()) or page.is_closed():
+                        return stopped
 
-                    try:
-                        if page.is_closed():
-                            return {"authenticated": False, "stopped": True, "domain": domain}
-                        cur_url = page.url or ""
-                    except Exception:
-                        return {"authenticated": False, "stopped": True, "domain": domain}
-
+                    cur_url = page.url or ""
                     parsed = urlparse(cur_url)
                     if (
                         "read.amazon." in parsed.netloc.lower()
                         and "/kindle-library" in parsed.path.lower()
                         and not _is_auth_redirect(cur_url)
                     ):
-                        # Wait briefly for cookies & storage to settle
-                        time.sleep(2.0)
-                        if progress_cb:
-                            progress_cb(
-                                {
-                                    "phase": "login",
-                                    "message": f"Đã lưu phiên đăng nhập Amazon ({domain}) thành công!",
-                                }
-                            )
+                        # Give Chrome time to save cookies while processing browser events.
+                        _interruptible_wait(page, 2000, stop_event)
+                        if (stop_event and stop_event.is_set()) or page.is_closed():
+                            return stopped
                         return {"authenticated": True, "domain": domain}
 
-                    time.sleep(1.0)
+                    # The sync API dispatches events during browser calls. The URL and
+                    # closed flag stay stale if this thread only calls time.sleep().
+                    page.wait_for_timeout(250)
 
                 raise RuntimeError("Hết thời gian chờ đăng nhập Amazon (timeout).")
+            except Exception:
+                if (stop_event and stop_event.is_set()) or (page and page.is_closed()):
+                    return stopped
+                raise
             finally:
                 try:
                     context.close()
@@ -608,7 +609,7 @@ def _rewind_to_book_beginning(
     publisher_meta: dict[str, Any],
     domain: str = "",
     progress_cb: ProgressCallback | None = None,
-) -> DirectionType:
+) -> tuple[DirectionType, bool]:
     if progress_cb:
         progress_cb(
             {
@@ -618,14 +619,6 @@ def _rewind_to_book_beginning(
         )
 
     _close_any_open_menus(page)
-
-    prev_src = ""
-    try:
-        img_loc = page.locator(img_selector).first
-        if img_loc.count() > 0:
-            prev_src = img_loc.get_attribute("src", timeout=1500) or ""
-    except Exception:
-        prev_src = ""
 
     # Hover top center to reveal reader header chrome
     try:
@@ -641,6 +634,17 @@ def _rewind_to_book_beginning(
         'button[aria-label="目次"]'
     ).first
 
+    toc_list = publisher_meta.get("toc") if isinstance(publisher_meta, dict) else None
+    first_entry = toc_list[0] if isinstance(toc_list, list) and toc_list else {}
+    first_label = str(first_entry.get("label") or "").strip().lower() if isinstance(first_entry, dict) else ""
+    raw_first_pos = first_entry.get("tocPositionId") if isinstance(first_entry, dict) else None
+    try:
+        first_pos = int(raw_first_pos) if raw_first_pos is not None else None
+    except (TypeError, ValueError):
+        first_pos = None
+    first_is_cover = first_pos == 0 or first_label in ("表紙", "cover", "bìa", "bia")
+
+    toc_clicked = False
     if toc_btn.count() > 0:
         try:
             toc_btn.click(timeout=3000)
@@ -648,8 +652,9 @@ def _rewind_to_book_beginning(
             first_toc.wait_for(state="visible", timeout=3000)
             first_toc.click(timeout=3000)
             page.wait_for_timeout(500)
+            toc_clicked = True
         except Exception:
-            pass
+            toc_clicked = False
 
     _close_any_open_menus(page)
 
@@ -658,37 +663,29 @@ def _rewind_to_book_beginning(
     except Exception:
         pass
 
-    # Wait for updated Cover / first page image
-    deadline = time.monotonic() + 4.5
-    src_deadline = time.monotonic() + 2.5
-    while time.monotonic() < deadline:
-        try:
-            new_src = page.locator(img_selector).first.get_attribute("src", timeout=500) or ""
-            if new_src and (not prev_src or new_src != prev_src or time.monotonic() >= src_deadline):
-                break
-        except Exception:
-            pass
-        page.wait_for_timeout(80)
     page.wait_for_timeout(600)
 
     # Re-detect authoritative reading direction after TOC navigation
     effective_dir = _detect_live_reading_direction(page, publisher_meta, domain)
 
-    # Extra cover check: if TOC starts after Cover (e.g. front matter / title page / cover),
-    # step backward up to 30 pages while Previous page exists and image src keeps changing.
-    toc_list = publisher_meta.get("toc") if isinstance(publisher_meta, dict) else None
-    first_pos = 0
-    first_lbl = ""
-    if isinstance(toc_list, list) and toc_list:
-        first_entry = toc_list[0] or {}
-        first_pos = int(first_entry.get("tocPositionId") or 0)
-        first_lbl = str(first_entry.get("label") or "").strip().lower()
-
-    has_prev_btn = page.locator('button[aria-label="Previous page"], button[title="Previous page"]').count() > 0
-    if (first_pos > 0 and first_lbl not in ("表紙", "cover")) or has_prev_btn:
+    start_verified = bool(toc_clicked and first_is_cover)
+    # Some books begin with a preface entry rather than a cover entry. In that case,
+    # only trust the rewind if Kindle exposes a disabled Previous-page control at the start.
+    if toc_clicked and not start_verified:
         prev_key = "ArrowRight" if effective_dir == "left" else "ArrowLeft"
-        for _ in range(30):
-            if page.locator('button[aria-label="Previous page"], button[title="Previous page"]').count() == 0:
+        previous = page.locator(
+            'button[aria-label="Previous page"], button[title="Previous page"]'
+        ).first
+        for _ in range(100):
+            try:
+                if previous.count() == 0:
+                    break
+                aria_disabled = (previous.get_attribute("aria-disabled") or "").lower()
+                disabled = previous.get_attribute("disabled") is not None
+                if aria_disabled == "true" or disabled or not previous.is_enabled():
+                    start_verified = True
+                    break
+            except Exception:
                 break
             before_src = ""
             try:
@@ -708,10 +705,18 @@ def _rewind_to_book_beginning(
                     pass
                 page.wait_for_timeout(60)
             if not changed:
+                try:
+                    aria_disabled = (previous.get_attribute("aria-disabled") or "").lower()
+                    disabled = previous.get_attribute("disabled") is not None
+                    start_verified = aria_disabled == "true" or disabled or not previous.is_enabled()
+                except Exception:
+                    start_verified = False
                 break
             page.wait_for_timeout(250)
+        else:
+            start_verified = False
 
-    return effective_dir
+    return effective_dir, start_verified
 
 
 def _capture_current_frame_bytes(
@@ -761,6 +766,8 @@ def run_web_autopilot_capture(
     on_page_saved: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     _acquire_browser_lock()
+    capture_backup_created = False
+    need_ordered_recapture = False
     try:
         CHROME_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
         workspace.ensure_dirs()
@@ -768,12 +775,17 @@ def run_web_autopilot_capture(
 
         meta = workspace.load_metadata()
         need_ordered_recapture = bool(
-            resume and not meta.started_from_beginning and len(workspace.list_pages()) > 0
+            resume
+            and not meta.capture_start_verified
+            and len(workspace.list_pages()) > 0
         )
-        if not resume or need_ordered_recapture:
+        if need_ordered_recapture:
+            workspace.backup_capture_state()
+            capture_backup_created = True
+            workspace.reset_for_full_recapture()
+        elif not resume:
             workspace.backup_existing_pages()
         if need_ordered_recapture:
-            workspace.clear_pages_and_cache()
             tracker = PageIngestTracker(workspace, same_limit=same_limit, resume=False)
         else:
             tracker = PageIngestTracker(workspace, same_limit=same_limit, resume=resume)
@@ -783,6 +795,8 @@ def run_web_autopilot_capture(
         meta.domain = domain
         if not resume or need_ordered_recapture:
             meta.capture_complete = False
+            meta.started_from_beginning = False
+            meta.capture_start_verified = False
         workspace.save_metadata(meta)
         reached_end = False
 
@@ -935,7 +949,7 @@ def run_web_autopilot_capture(
                 # Rewind to Cover/Beginning for fresh captures or legacy incomplete captures,
                 # or verify resume continuity if resuming from an earlier start-from-cover run.
                 if not resume or need_ordered_recapture:
-                    effective_dir = _rewind_to_book_beginning(
+                    effective_dir, start_verified = _rewind_to_book_beginning(
                         page,
                         img_selector,
                         effective_dir,
@@ -943,8 +957,15 @@ def run_web_autopilot_capture(
                         domain=domain,
                         progress_cb=progress_cb,
                     )
+                    if not start_verified:
+                        raise RuntimeError(
+                            "Không xác minh được Kindle đã về Trang bìa/đầu sách. "
+                            "Đã dừng trước khi lấy trang để tránh tạo EPUB thiếu chương. "
+                            "Hãy mở Mục lục trong Kindle và kiểm tra mục đầu tiên là Trang bìa."
+                        )
                     cur_meta = workspace.load_metadata()
                     cur_meta.started_from_beginning = True
+                    cur_meta.capture_start_verified = True
                     if direction not in ("left", "right"):
                         cur_meta.reading_direction = effective_dir
                     workspace.save_metadata(cur_meta)
@@ -953,7 +974,7 @@ def run_web_autopilot_capture(
                         cur_bytes = _capture_current_frame_bytes(page, img_selector, captured_blobs)
                         cur_md5 = analyze_page_image(cur_bytes)["md5"]
                         if cur_md5 not in tracker.seen_md5s:
-                            effective_dir = _rewind_to_book_beginning(
+                            effective_dir, start_verified = _rewind_to_book_beginning(
                                 page,
                                 img_selector,
                                 effective_dir,
@@ -961,10 +982,17 @@ def run_web_autopilot_capture(
                                 domain=domain,
                                 progress_cb=progress_cb,
                             )
+                            if not start_verified:
+                                raise RuntimeError(
+                                    "Không xác minh được Kindle đã về Trang bìa/đầu sách. "
+                                    "Đã dừng trước khi lấy trang để tránh tạo EPUB thiếu chương."
+                                )
+                            cur_meta = workspace.load_metadata()
+                            cur_meta.started_from_beginning = True
+                            cur_meta.capture_start_verified = True
                             if direction not in ("left", "right"):
-                                cur_meta = workspace.load_metadata()
                                 cur_meta.reading_direction = effective_dir
-                                workspace.save_metadata(cur_meta)
+                            workspace.save_metadata(cur_meta)
                     except Exception:
                         pass
 
@@ -975,7 +1003,11 @@ def run_web_autopilot_capture(
 
                 while tracker.saved_in_session < max_pages:
                     if stop_event and stop_event.is_set():
-                        workspace.restore_pages_backup_if_better()
+                        if capture_backup_created:
+                            workspace.restore_capture_state_backup()
+                            capture_backup_created = False
+                        else:
+                            workspace.restore_pages_backup_if_better()
                         return {
                             "stopped": True,
                             "saved_pages": tracker.saved_in_session,
@@ -1138,13 +1170,19 @@ def run_web_autopilot_capture(
                     meta_end = workspace.load_metadata()
                     meta_end.capture_complete = True
                     workspace.save_metadata(meta_end)
-                    workspace.cleanup_pages_backup()
+                    if not need_ordered_recapture:
+                        workspace.cleanup_pages_backup()
                 else:
-                    workspace.restore_pages_backup_if_better()
+                    if capture_backup_created:
+                        workspace.restore_capture_state_backup()
+                        capture_backup_created = False
+                    else:
+                        workspace.restore_pages_backup_if_better()
 
                 return {
                     "stopped": False,
                     "reached_end": reached_end,
+                    "start_verified": workspace.load_metadata().capture_start_verified,
                     "saved_pages": tracker.saved_in_session,
                     "total_pages": len(workspace.list_pages()),
                     "publisher_meta": publisher_meta,
@@ -1154,5 +1192,9 @@ def run_web_autopilot_capture(
                     context.close()
                 except Exception:
                     pass
+    except Exception:
+        if capture_backup_created:
+            workspace.restore_capture_state_backup()
+        raise
     finally:
         _browser_profile_lock.release()

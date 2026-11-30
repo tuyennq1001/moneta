@@ -50,6 +50,7 @@ def test_resume_tracker_skips_existing_and_tracks_partial_vs_complete(tmp_path: 
 
     meta = ws.load_metadata()
     meta.capture_complete = True
+    meta.capture_start_verified = True
     ws.save_metadata(meta)
     assert ws.status_summary()["capture_state"] == "complete"
 
@@ -74,8 +75,9 @@ def test_translated_autopilot_auto_builds_original_and_supports_live_preview(
         meta.title = "カエルの楽園"
         meta.author = "百田尚樹"
         meta.capture_complete = True
+        meta.capture_start_verified = True
         workspace.save_metadata(meta)
-        return {"stopped": False, "reached_end": True, "saved_pages": 2, "total_pages": 2}
+        return {"stopped": False, "reached_end": True, "start_verified": True, "saved_pages": 2, "total_pages": 2}
 
     def _fake_ocr(workspace: BookWorkspace, settings, **kwargs):
         from kindle_export.ocr_pipeline import merge_pages_into_document
@@ -99,17 +101,18 @@ def test_translated_autopilot_auto_builds_original_and_supports_live_preview(
             )
         return merge_pages_into_document(workspace)
 
-    def _fake_translate(workspace: BookWorkspace, settings, target_lang: str = "vi", **kwargs):
+    def _fake_translate(workspace: BookWorkspace, settings, target_lang: str, *, translation_id: str, **kwargs):
         tr = TranslatedDocument(
             book_id=workspace.book_id,
             source_language="ja",
             target_language=target_lang,
+            translation_id=translation_id,
             blocks=[
                 DocumentBlock(id="b00001", type="heading", level=1, text="Chương 1"),
                 DocumentBlock(id="b00002", type="paragraph", text="Nội dung trang 1 và 2."),
             ],
         )
-        atomic_write_json(workspace.translated_doc_path(target_lang), tr.model_dump())
+        atomic_write_json(workspace.translation_run_document_path(translation_id), tr.model_dump())
         return tr
 
     monkeypatch.setattr(srv, "run_web_autopilot_capture", _fake_capture)
@@ -168,7 +171,8 @@ def test_translated_autopilot_auto_builds_original_and_supports_live_preview(
         if st in ("completed", "failed", "stopped"):
             break
         time.sleep(0.03)
-    assert client.get(f"/api/jobs/{jid_tr}").json()["status"] == "completed"
+    translated_job = client.get(f"/api/jobs/{jid_tr}").json()
+    assert translated_job["status"] == "completed", translated_job
 
     book_detail = client.get("/api/books/asin-b0873zp491").json()
     assert book_detail["editions"]["original"]["ready"] is True
@@ -245,8 +249,9 @@ def test_same_language_translation_guard(tmp_path: Path, monkeypatch) -> None:
         meta.title = "テスト書籍"
         meta.author = "著者"
         meta.capture_complete = True
+        meta.capture_start_verified = True
         workspace.save_metadata(meta)
-        return {"stopped": False, "reached_end": True, "saved_pages": 1, "total_pages": 1}
+        return {"stopped": False, "reached_end": True, "start_verified": True, "saved_pages": 1, "total_pages": 1}
 
     def _fake_ocr(workspace: BookWorkspace, settings, **kwargs):
         from kindle_export.ocr_pipeline import merge_pages_into_document

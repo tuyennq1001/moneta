@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import threading
+import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -16,6 +17,73 @@ from .models import DocumentBlock, MergedDocument, TranslatedDocument
 from .storage import BookWorkspace, atomic_write_json
 
 ProgressCallback = Callable[[dict[str, Any]], None]
+
+TRANSLATION_STYLES = {
+    "natural": "Tự nhiên",
+    "novel": "Tiểu thuyết",
+    "technical": "Khoa học / kỹ thuật",
+    "guide": "Giáo trình / hướng dẫn",
+}
+
+TRANSLATION_STYLE_INSTRUCTIONS = {
+    "natural": "Dùng câu văn tự nhiên, rõ nghĩa và trung thành với sắc thái của nguyên tác.",
+    "novel": (
+        "Giữ giọng kể, nhịp văn, hội thoại và cá tính nhân vật. "
+        "Chọn cách xưng hô theo quan hệ nhân vật và giữ nhất quán xuyên suốt."
+    ),
+    "technical": (
+        "Ưu tiên độ chính xác. Giữ nguyên ý nghĩa thuật ngữ, số liệu, đơn vị, "
+        "công thức, chú thích và cấu trúc bảng."
+    ),
+    "guide": (
+        "Ưu tiên câu rõ, dễ làm theo. Giữ nguyên thứ tự thao tác, ví dụ, "
+        "cảnh báo và quan hệ giữa các bước."
+    ),
+}
+
+
+def resolve_translation_style(
+    adapter: Any,
+    blocks: list[DocumentBlock],
+    book_title: str,
+    model: str,
+    requested_style: str,
+) -> str:
+    if requested_style in TRANSLATION_STYLES:
+        return requested_style
+
+    sample_lines = [
+        block.text.strip()
+        for block in blocks
+        if block.type in ("heading", "paragraph") and block.text.strip()
+    ][:12]
+    sample = "\n".join(sample_lines)[:6000]
+    if not sample:
+        return "natural"
+
+    prompt = f"""Classify this book's translation style from its title, headings and source passages.
+Choose exactly one label that best fits the book: novel, technical, guide, natural.
+Use novel for fiction and literary narratives, technical for scientific or technical books,
+guide for textbooks and instructional material, and natural when no category clearly fits.
+Return the requested structured format with id "style" and text containing only that label.
+
+TITLE: {book_title}
+CONTENTS:
+{sample}
+"""
+    try:
+        items, _, _ = adapter.translate_batch(prompt, model=model)
+        label = next(
+            (
+                str(item.get("text", "")).strip().lower()
+                for item in items
+                if item.get("id") == "style"
+            ),
+            "",
+        )
+        return label if label in TRANSLATION_STYLES else "natural"
+    except Exception:
+        return "natural"
 
 LANGUAGE_NAMES = {
     "vi": "Vietnamese (Tiếng Việt)",
@@ -163,6 +231,7 @@ def _build_translation_prompt(
     book_title: str,
     rolling_context: list[tuple[str, str]],
     glossary: list[dict[str, str]] | None = None,
+    translation_style: str = "natural",
 ) -> str:
     context_section = ""
     if glossary:
@@ -192,8 +261,13 @@ def _build_translation_prompt(
         for b in batch
     ]
 
-    return f"""You are an expert literary and technical book translator.
+    style_instructions = TRANSLATION_STYLE_INSTRUCTIONS.get(
+        translation_style, TRANSLATION_STYLE_INSTRUCTIONS["natural"]
+    )
+    return f"""You are an expert book translator.
 Translate the following structured book blocks from "{book_title}" into natural, fluent, publication-grade {target_lang_label}.
+TRANSLATION STYLE: {TRANSLATION_STYLES.get(translation_style, TRANSLATION_STYLES["natural"])}
+{style_instructions}
 
 STRICT RULES:
 1. Return EVERY item in `items` with the EXACT SAME `id` and in the EXACT SAME order ({len(batch)} items total). Never drop, merge, or summarize items.
@@ -207,12 +281,19 @@ INPUT BLOCKS JSON:
 
 
 def _batch_cache_key(
-    batch: list[DocumentBlock], target_lang: str, model: str, glossary_sig: str = ""
+    batch: list[DocumentBlock],
+    target_lang: str,
+    model: str,
+    glossary_sig: str = "",
+    provider: str = "",
+    translation_style: str = "natural",
 ) -> str:
     raw = json.dumps(
         {
             "target": target_lang,
             "model": model,
+            "provider": provider,
+            "style": translation_style,
             "glossary": glossary_sig,
             "items": [(b.id, b.text, b.table_rows) for b in batch],
         },
@@ -221,12 +302,105 @@ def _batch_cache_key(
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def run_translation_preview(
+    workspace: BookWorkspace,
+    settings: AppSettings,
+    target_lang: str,
+    provider_override: str | None = None,
+    model_override: str | None = None,
+    translation_style: str = "natural",
+) -> dict[str, Any]:
+    if not workspace.merged_path.exists():
+        raise RuntimeError("Chưa có dữ liệu OCR đã ghép. Hãy hoàn tất Bản gốc trước.")
+
+    merged = MergedDocument.model_validate(
+        json.loads(workspace.merged_path.read_text(encoding="utf-8"))
+    )
+    meta = workspace.load_metadata()
+    adapter, provider_name = build_ai_adapter(settings, provider_override)
+    if model_override is not None:
+        model_name = model_override
+    elif provider_name == "gemini_sub":
+        model_name = settings.gemini_sub_model
+    elif provider_name == "chatgpt_sub":
+        model_name = settings.chatgpt_sub_model
+    elif provider_name == "gemini":
+        model_name = settings.gemini_translate_model
+    else:
+        model_name = settings.openai_translate_model
+
+    sample_blocks: list[DocumentBlock] = []
+    sample_chars = 0
+    for block in merged.blocks:
+        has_table_content = block.type == "table" and any(
+            str(cell).strip() for row in block.table_rows for cell in row
+        )
+        if block.type not in ("heading", "paragraph", "table") or not (
+            block.text.strip() or has_table_content
+        ):
+            continue
+        if sample_blocks and sample_chars >= 1400:
+            break
+        sample_blocks.append(block)
+        sample_chars += len(block.text)
+        if len(sample_blocks) >= 6:
+            break
+    if not sample_blocks:
+        raise RuntimeError("Không tìm thấy đoạn văn bản để tạo bản dịch thử.")
+
+    resolved_style = resolve_translation_style(
+        adapter, merged.blocks, meta.title, model_name, translation_style
+    )
+    target_code = target_lang.lower().strip()
+    target_label = LANGUAGE_NAMES.get(target_code, target_lang)
+    prompt = _build_translation_prompt(
+        batch=sample_blocks,
+        target_lang_label=target_label,
+        book_title=meta.title,
+        rolling_context=[],
+        translation_style=resolved_style,
+    )
+    translated_items, _, _ = adapter.translate_batch(prompt, model=model_name)
+    by_id = {str(item.get("id", "")): item for item in translated_items}
+    missing_ids = [block.id for block in sample_blocks if block.id not in by_id]
+    if missing_ids:
+        raise AIError(f"Bản dịch thử thiếu đoạn: {', '.join(missing_ids)}")
+
+    return {
+        "provider": provider_name,
+        "model": model_name,
+        "translation_style": translation_style,
+        "resolved_translation_style": resolved_style,
+        "source_blocks": [
+            {
+                "id": block.id,
+                "type": block.type,
+                "text": block.text,
+                "table_rows": block.table_rows,
+            }
+            for block in sample_blocks
+        ],
+        "translated_blocks": [
+            {
+                "id": block.id,
+                "type": block.type,
+                "text": str(by_id[block.id].get("text", "") or ""),
+                "table_rows": by_id[block.id].get("table_rows") or [],
+            }
+            for block in sample_blocks
+        ],
+    }
+
+
 def run_translation_pipeline(
     workspace: BookWorkspace,
     settings: AppSettings,
     target_lang: str = "vi",
     provider_override: str | None = None,
     model_override: str | None = None,
+    translation_style: str = "natural",
+    resolved_translation_style: str | None = None,
+    translation_id: str | None = None,
     workers: int | None = None,
     force: bool = False,
     stop_event: threading.Event | None = None,
@@ -257,6 +431,9 @@ def run_translation_pipeline(
         max_workers = min(max_workers, 2)
     target_code = target_lang.lower().strip()
     target_label = LANGUAGE_NAMES.get(target_code, target_lang)
+    resolved_style = resolved_translation_style or resolve_translation_style(
+        adapter, merged.blocks, meta.title, model_name, translation_style
+    )
 
     cache_dir = workspace.translation_cache_dir(target_code)
     glossary_path = cache_dir / "glossary.json"
@@ -299,9 +476,17 @@ def run_translation_pipeline(
             provider=provider_name,
             model=model_name,
             cover_rel_path=merged.cover_rel_path,
+            translation_id=translation_id or uuid.uuid4().hex[:12],
+            translation_style=translation_style,
+            resolved_translation_style=resolved_style,
             blocks=merged.blocks,
         )
-        atomic_write_json(workspace.translated_doc_path(target_code), out_doc.model_dump())
+        output_path = (
+            workspace.translation_run_document_path(out_doc.translation_id)
+            if translation_id
+            else workspace.translated_doc_path(target_code)
+        )
+        atomic_write_json(output_path, out_doc.model_dump())
         return out_doc
 
     progress_lock = threading.Lock()
@@ -330,7 +515,14 @@ def run_translation_pipeline(
             if stop_event and stop_event.is_set():
                 raise RuntimeError("Đã dừng tiến trình dịch theo yêu cầu.")
 
-            ckey = _batch_cache_key(batch, target_code, model_name, glossary_sig)
+            ckey = _batch_cache_key(
+                batch,
+                target_code,
+                model_name,
+                glossary_sig,
+                provider=provider_name,
+                translation_style=resolved_style,
+            )
             cfile: Path = cache_dir / f"batch_{ckey}.json"
             cached_items: list[dict[str, Any]] | None = None
 
@@ -351,6 +543,7 @@ def run_translation_pipeline(
                     book_title=meta.title,
                     rolling_context=rolling_ctx,
                     glossary=_glossary_for_batch(glossary, batch),
+                    translation_style=resolved_style,
                 )
                 items, in_tok, out_tok = adapter.translate_batch(prompt, model=model_name)
                 by_id = {str(it.get("id", "")): it for it in items}
@@ -423,9 +616,17 @@ def run_translation_pipeline(
         target_language=target_code,
         provider=provider_name,
         model=model_name,
+        translation_id=translation_id or uuid.uuid4().hex[:12],
+        translation_style=translation_style,
+        resolved_translation_style=resolved_style,
         cover_rel_path=merged.cover_rel_path,
         glossary=glossary,
         blocks=final_blocks,
     )
-    atomic_write_json(workspace.translated_doc_path(target_code), out_doc.model_dump())
+    output_path = (
+        workspace.translation_run_document_path(out_doc.translation_id)
+        if translation_id
+        else workspace.translated_doc_path(target_code)
+    )
+    atomic_write_json(output_path, out_doc.model_dump())
     return out_doc

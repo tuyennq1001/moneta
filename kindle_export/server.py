@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import shutil
 import subprocess
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,7 +16,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .ai_providers import AIError, trigger_subscription_login
+from .ai_providers import AIError, list_available_models, trigger_subscription_login
 from .autopilot_web import (
     CHROME_PROFILE_DIR,
     KINDLE_LIBRARY_CACHE,
@@ -25,6 +27,7 @@ from .autopilot_web import (
     sync_kindle_library,
 )
 from .capture_mac import PageIngestTracker, run_mac_capture
+from .capture_validation import validate_capture_files
 from .config import (
     APP_ENV,
     APP_VERSION,
@@ -43,6 +46,7 @@ from .models import (
     MergedDocument,
     OutputMode,
     TranslatedDocument,
+    utc_now_iso,
 )
 from .ocr_pipeline import (
     BackgroundPageOCRStreamer,
@@ -51,15 +55,38 @@ from .ocr_pipeline import (
     run_ocr_pipeline,
     should_merge_paragraphs,
 )
-from .storage import BookWorkspace, atomic_write_bytes, get_or_create_book, list_all_books
+from .storage import (
+    BookWorkspace,
+    atomic_write_bytes,
+    atomic_write_json,
+    get_or_create_book,
+    list_all_books,
+    slugify,
+)
 from .toc_utils import group_blocks_into_chapters, load_book_toc_context
-from .translator import LANGUAGE_NAMES, run_translation_pipeline
+from .translator import LANGUAGE_NAMES, run_translation_pipeline, run_translation_preview
 
 VI_LANG_LABELS = {
     "ja": "Tiếng Nhật",
     "vi": "Tiếng Việt",
     "en": "Tiếng Anh",
 }
+
+
+def _require_verified_autopilot_capture(ws: BookWorkspace) -> None:
+    if ws.load_metadata().source_type != "autopilot":
+        return
+    summary = ws.status_summary()
+    if summary.get("capture_state") == "complete":
+        return
+    state = summary.get("capture_state")
+    if state == "incomplete":
+        detail = "Mục lục cho thấy sách đang thiếu chương. Hãy lấy lại từ Trang bìa trước khi tạo EPUB hoặc dịch."
+    elif state == "unverified":
+        detail = "Chưa xác minh được sách bắt đầu từ Trang bìa. Hãy kiểm tra mục lục Kindle và lấy lại từ đầu."
+    else:
+        detail = "Sách chưa được lấy tới cuối. Hãy hoàn tất việc lấy trang trước khi tạo EPUB hoặc dịch."
+    raise HTTPException(status_code=409, detail=detail)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -76,6 +103,7 @@ app.add_middleware(
 
 _web_trackers_lock = threading.Lock()
 _web_trackers: dict[str, PageIngestTracker] = {}
+AMAZON_AUTH_JOB_KEY = "__amazon_auth__"
 
 
 def _resolve_book(book_id: str) -> BookWorkspace:
@@ -129,6 +157,19 @@ class ProcessExportRequest(BaseModel):
     force_translate: bool = False
 
 
+TranslationStyle = Literal["auto", "natural", "novel", "technical", "guide"]
+
+
+class TranslationRequest(BaseModel):
+    target_lang: str = "vi"
+    provider: ProviderType | None = None
+    translate_model: str | None = None
+    translation_style: TranslationStyle = "auto"
+    resolved_translation_style: str | None = None
+    force_translate: bool = False
+    translation_id: str | None = None
+
+
 class AmazonDomainRequest(BaseModel):
     domain: str = "read.amazon.co.jp"
 
@@ -144,6 +185,11 @@ class AutopilotRunRequest(BaseModel):
     mode: OutputMode = "original"
     target_lang: str = "vi"
     provider: ProviderType | None = None
+    translate_model: str | None = None
+    translation_style: TranslationStyle = "auto"
+    translation_preview_first: bool = False
+    resolved_translation_style: str | None = None
+    translation_id: str | None = None
     max_pages: int = Field(default=1000, ge=1, le=5000)
     delay: float = Field(default=0.8, ge=0.3, le=10.0)
     speed_profile: SpeedProfile = "safe"
@@ -167,6 +213,14 @@ def api_get_settings() -> dict[str, Any]:
 def api_update_settings(payload: dict[str, Any]) -> dict[str, Any]:
     updated = save_settings(payload)
     return public_settings_dict(updated)
+
+
+@app.get("/api/providers/models")
+def api_provider_models(provider: str, refresh: bool = False) -> dict[str, Any]:
+    try:
+        return {"provider": provider, "models": list_available_models(provider, refresh)}
+    except AIError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.post("/api/providers/login")
@@ -206,6 +260,260 @@ def api_get_book(book_id: str) -> dict[str, Any]:
     job = job_manager.get_latest_for_book(ws.book_id)
     summary["latest_job"] = job.to_dict() if job else None
     return summary
+
+
+def _load_translation_runs(ws: BookWorkspace) -> list[dict[str, Any]]:
+    if not ws.translation_runs_path.is_file():
+        return []
+    try:
+        data = json.loads(ws.translation_runs_path.read_text(encoding="utf-8"))
+        return data.get("runs", []) if isinstance(data, dict) else []
+    except Exception:
+        return []
+
+
+def _save_translation_run(ws: BookWorkspace, update: dict[str, Any]) -> None:
+    runs = _load_translation_runs(ws)
+    run_id = str(update["translation_id"])
+    existing = next((entry for entry in runs if entry.get("translation_id") == run_id), {})
+    existing.update(update)
+    runs = [entry for entry in runs if entry.get("translation_id") != run_id]
+    runs.append(existing)
+    atomic_write_json(ws.translation_runs_path, {"runs": runs})
+
+
+def _publish_translation_version(
+    ws: BookWorkspace, translated: TranslatedDocument
+) -> str:
+    target_lang = sanitize_bcp47(translated.target_language)
+    translation_id = translated.translation_id
+    run_document = ws.translation_run_document_path(translation_id)
+    file_name = (
+        f"{slugify(ws.load_metadata().title, fallback=ws.book_id)}_"
+        f"{target_lang}_{translation_id}.epub"
+    )
+    final_epub = ws.exports_dir / file_name
+    temp_epub = ws.exports_dir / f".{file_name}.tmp"
+    try:
+        build_epub_file(
+            workspace=ws,
+            mode="translated",
+            target_lang=target_lang,
+            output_path=temp_epub,
+            translated_doc_override=run_document,
+        )
+        os.replace(temp_epub, final_epub)
+    finally:
+        if temp_epub.exists():
+            temp_epub.unlink()
+
+    atomic_write_json(
+        ws.translation_version_document_path(target_lang, translation_id),
+        translated.model_dump(),
+    )
+    atomic_write_json(ws.translated_doc_path(target_lang), translated.model_dump())
+    version = {
+        "translation_id": translation_id,
+        "target_lang": target_lang,
+        "filename": file_name,
+        "created_at": translated.created_at,
+        "provider": translated.provider,
+        "model": translated.model,
+        "translation_style": translated.translation_style,
+        "resolved_translation_style": translated.resolved_translation_style,
+    }
+    try:
+        history = json.loads(ws.translation_history_path.read_text(encoding="utf-8"))
+    except Exception:
+        history = {"versions": []}
+    versions = [
+        entry
+        for entry in history.get("versions", [])
+        if entry.get("translation_id") != translation_id
+    ]
+    versions.append(version)
+    atomic_write_json(ws.translation_history_path, {"versions": versions})
+    return file_name
+
+
+def _start_translation_job(
+    ws: BookWorkspace,
+    req: TranslationRequest,
+    preview_only: bool = False,
+) -> dict[str, Any]:
+    _require_verified_autopilot_capture(ws)
+    if job_manager.get_active_for_book(ws.book_id):
+        raise HTTPException(
+            status_code=409,
+            detail="Cuốn sách này đang có một tiến trình chạy nền. Hãy đợi xong hoặc bấm Dừng trước.",
+        )
+    translation_id = req.translation_id or uuid.uuid4().hex[:12]
+    req = req.model_copy(update={"translation_id": translation_id})
+    now = utc_now_iso()
+    _save_translation_run(
+        ws,
+        {
+            "translation_id": translation_id,
+            "target_lang": req.target_lang.lower().strip(),
+            "status": "running",
+            "request": req.model_dump(),
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+
+    def _runner(rec: JobRecord, progress_cb) -> dict[str, Any]:
+        try:
+            settings = load_settings()
+            if preview_only:
+                progress_cb(
+                    {
+                        "phase": "translating",
+                        "message": "Đang dịch thử một đoạn trong sách...",
+                    }
+                )
+                preview = run_translation_preview(
+                    workspace=ws,
+                    settings=settings,
+                    target_lang=req.target_lang,
+                    provider_override=req.provider,
+                    model_override=req.translate_model or None,
+                    translation_style=req.translation_style,
+                )
+                _save_translation_run(
+                    ws,
+                    {
+                        "translation_id": translation_id,
+                        "target_lang": req.target_lang.lower().strip(),
+                        "status": "preview_ready",
+                        "request": req.model_dump(),
+                        "provider": preview["provider"],
+                        "model": preview["model"],
+                        "resolved_translation_style": preview[
+                            "resolved_translation_style"
+                        ],
+                        "updated_at": utc_now_iso(),
+                    },
+                )
+                return {
+                    "translation_id": translation_id,
+                    "translation_preview": preview,
+                    "message": "Đã tạo bản dịch thử.",
+                }
+
+            run_ocr_pipeline(
+                workspace=ws,
+                settings=settings,
+                provider_override=req.provider,
+                stop_event=rec.stop_event,
+                progress_cb=progress_cb,
+            )
+            source_lang = sanitize_bcp47(ws.detect_source_language() or "ja")
+            target_lang = sanitize_bcp47(req.target_lang)
+            if source_lang == target_lang:
+                raise RuntimeError("Ngôn ngữ đích trùng với bản gốc của sách.")
+
+            translated = run_translation_pipeline(
+                workspace=ws,
+                settings=settings,
+                target_lang=target_lang,
+                provider_override=req.provider,
+                model_override=req.translate_model or None,
+                translation_style=req.translation_style,
+                resolved_translation_style=req.resolved_translation_style,
+                translation_id=translation_id,
+                force=req.force_translate,
+                stop_event=rec.stop_event,
+                progress_cb=progress_cb,
+            )
+            file_name = _publish_translation_version(ws, translated)
+            _save_translation_run(
+                ws,
+                {
+                    "translation_id": translation_id,
+                    "target_lang": target_lang,
+                    "status": "completed",
+                    "request": req.model_dump(),
+                    "provider": translated.provider,
+                    "model": translated.model,
+                    "resolved_translation_style": translated.resolved_translation_style,
+                    "filename": file_name,
+                    "updated_at": utc_now_iso(),
+                },
+            )
+            return {
+                "translation_id": translation_id,
+                "output_epub": file_name,
+                "message": f"Đã xuất thành công {file_name}.",
+            }
+        except Exception:
+            _save_translation_run(
+                ws,
+                {
+                    "translation_id": translation_id,
+                    "target_lang": req.target_lang.lower().strip(),
+                    "status": "stopped" if rec.stop_event.is_set() else "failed",
+                    "request": req.model_dump(),
+                    "updated_at": utc_now_iso(),
+                },
+            )
+            raise
+
+    try:
+        job = job_manager.start_job(
+            ws.book_id,
+            "translation_preview" if preview_only else "translation",
+            _runner,
+            request={**req.model_dump(), "translation_preview": preview_only},
+        )
+    except RuntimeError as exc:
+        _save_translation_run(
+            ws,
+            {
+                "translation_id": translation_id,
+                "target_lang": req.target_lang.lower().strip(),
+                "status": "failed",
+                "request": req.model_dump(),
+                "updated_at": utc_now_iso(),
+            },
+        )
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return job.to_dict()
+
+
+@app.post("/api/books/{book_id}/translation-preview")
+def api_translation_preview(book_id: str, req: TranslationRequest) -> dict[str, Any]:
+    return _start_translation_job(_resolve_book(book_id), req, preview_only=True)
+
+
+@app.post("/api/books/{book_id}/translations")
+def api_start_translation(book_id: str, req: TranslationRequest) -> dict[str, Any]:
+    return _start_translation_job(_resolve_book(book_id), req)
+
+
+@app.post("/api/books/{book_id}/translations/{translation_id}/resume")
+def api_resume_translation(book_id: str, translation_id: str) -> dict[str, Any]:
+    ws = _resolve_book(book_id)
+    entry = next(
+        (
+            run
+            for run in _load_translation_runs(ws)
+            if run.get("translation_id") == translation_id
+        ),
+        None,
+    )
+    if not entry or not isinstance(entry.get("request"), dict):
+        raise HTTPException(status_code=404, detail="Không tìm thấy lượt dịch để tiếp tục.")
+    saved_request = TranslationRequest.model_validate(entry["request"])
+    req = saved_request.model_copy(
+        update={
+            "translation_id": translation_id,
+            "force_translate": False,
+            "resolved_translation_style": entry.get("resolved_translation_style")
+            or saved_request.resolved_translation_style,
+        }
+    )
+    return _start_translation_job(ws, req)
 
 
 @app.patch("/api/books/{book_id}")
@@ -279,7 +587,11 @@ def _load_live_original_blocks(ws: BookWorkspace) -> tuple[list[DocumentBlock], 
             doc = MergedDocument.model_validate(
                 json.loads(ws.merged_path.read_text(encoding="utf-8"))
             )
-            is_partial = summary["capture_state"] == "partial" or doc.total_pages < summary["page_count"]
+            is_partial = summary["capture_state"] in (
+                "partial",
+                "incomplete",
+                "unverified",
+            ) or doc.total_pages < summary["page_count"]
             return doc.blocks, doc.total_pages, is_partial
         except Exception:
             pass
@@ -378,7 +690,11 @@ def _load_live_translated_blocks(
             doc = TranslatedDocument.model_validate(
                 json.loads(tr_path.read_text(encoding="utf-8"))
             )
-            is_partial = summary["capture_state"] == "partial"
+            is_partial = summary["capture_state"] in (
+                "partial",
+                "incomplete",
+                "unverified",
+            )
             return doc.blocks, summary["page_count"], is_partial
         except Exception:
             pass
@@ -486,30 +802,28 @@ def api_preview_book(book_id: str, mode: str = "auto") -> dict[str, Any]:
     pages = [p.name for p in ws.list_pages()]
 
     orig_blocks, orig_pages_done, orig_partial = _load_live_original_blocks(ws)
-    vi_data = _load_live_translated_blocks(ws, "vi")
-    en_data = _load_live_translated_blocks(ws, "en")
     src_lang = summary.get("source_lang", "")
-    ja_data = (
-        _load_live_translated_blocks(ws, "ja")
-        if (src_lang != "ja" or ws.translated_doc_path("ja").is_file())
-        else None
-    )
+    translated_data = {
+        lang: _load_live_translated_blocks(ws, lang)
+        for lang in LANGUAGE_NAMES
+        if src_lang != lang or ws.translated_doc_path(lang).is_file()
+    }
 
     available_modes: list[str] = []
     if pages:
         available_modes.append("images")
     if orig_blocks:
         available_modes.append("original")
-    if vi_data and vi_data[0]:
-        available_modes.append("vi")
-    if en_data and en_data[0]:
-        available_modes.append("en")
-    if ja_data and ja_data[0]:
-        available_modes.append("ja")
+    available_modes.extend(
+        lang
+        for lang, data in translated_data.items()
+        if data and data[0]
+    )
 
     chosen = (mode or "auto").lower().strip()
     if chosen == "auto":
-        for cand in ("vi", "en", "ja", "original", "images"):
+        language_priority = ("vi", "en", "ja", *LANGUAGE_NAMES.keys())
+        for cand in (*dict.fromkeys(language_priority), "original", "images"):
             if cand in available_modes:
                 chosen = cand
                 break
@@ -521,24 +835,13 @@ def api_preview_book(book_id: str, mode: str = "auto") -> dict[str, Any]:
     is_partial_preview = False
     processed_pages = summary["page_count"]
 
-    if chosen == "vi" and vi_data:
+    translated = translated_data.get(chosen)
+    if translated and translated[0]:
         chapters = _blocks_to_preview_chapters(
-            ws.book_id, vi_data[0], summary["title"], summary["author"], toc_ctx, use_source_toc=True
+            ws.book_id, translated[0], summary["title"], summary["author"], toc_ctx, use_source_toc=True
         )
-        processed_pages = vi_data[1]
-        is_partial_preview = vi_data[2]
-    elif chosen == "en" and en_data:
-        chapters = _blocks_to_preview_chapters(
-            ws.book_id, en_data[0], summary["title"], summary["author"], toc_ctx, use_source_toc=True
-        )
-        processed_pages = en_data[1]
-        is_partial_preview = en_data[2]
-    elif chosen == "ja" and ja_data:
-        chapters = _blocks_to_preview_chapters(
-            ws.book_id, ja_data[0], summary["title"], summary["author"], toc_ctx, use_source_toc=True
-        )
-        processed_pages = ja_data[1]
-        is_partial_preview = ja_data[2]
+        processed_pages = translated[1]
+        is_partial_preview = translated[2]
     elif chosen == "original" and orig_blocks:
         chapters = _blocks_to_preview_chapters(
             ws.book_id, orig_blocks, summary["title"], summary["author"], toc_ctx, use_source_toc=False
@@ -548,6 +851,9 @@ def api_preview_book(book_id: str, mode: str = "auto") -> dict[str, Any]:
     else:
         chosen = "images"
         is_partial_preview = summary["capture_state"] == "partial"
+
+    if summary["capture_state"] in ("partial", "incomplete", "unverified"):
+        is_partial_preview = True
 
     return {
         "book_id": ws.book_id,
@@ -642,6 +948,7 @@ def api_web_capture_ingest(book_id: str, req: WebCaptureIngestRequest) -> dict[s
 @app.post("/api/books/{book_id}/process")
 def api_process_and_export(book_id: str, req: ProcessExportRequest) -> dict[str, Any]:
     ws = _resolve_book(book_id)
+    _require_verified_autopilot_capture(ws)
     if not ws.list_pages():
         raise HTTPException(
             status_code=400,
@@ -755,41 +1062,64 @@ def api_amazon_status() -> dict[str, Any]:
             library_data = json.loads(KINDLE_LIBRARY_CACHE.read_text(encoding="utf-8"))
         except Exception:
             pass
-    auth_job = job_manager.get_latest_for_book("__amazon_auth__")
+    auth_job = job_manager.get_latest_for_book(AMAZON_AUTH_JOB_KEY)
     return {
         "has_profile": has_profile,
         "library": library_data,
-        "auth_job": auth_job.to_dict() if auth_job else None,
+        "auth_job": (
+            {**auth_job.to_dict(), "stop_requested": auth_job.stop_event.is_set()}
+            if auth_job else None
+        ),
         "today_captured_books": get_today_capture_stats(),
     }
 
 
 @app.post("/api/amazon/login")
 def api_amazon_login(req: AmazonDomainRequest) -> dict[str, Any]:
+    domain = req.domain.strip() or "read.amazon.co.jp"
+
     def _runner(rec: JobRecord, progress_cb) -> dict[str, Any]:
         res = open_amazon_login(
-            domain=req.domain.strip() or "read.amazon.co.jp",
+            domain=domain,
             stop_event=rec.stop_event,
             progress_cb=progress_cb,
         )
-        return {
-            "stopped": bool(res.get("stopped")),
-            "message": (
-                f"Đã lưu phiên đăng nhập Amazon ({res.get('domain')}) thành công!"
-                if res.get("authenticated")
+        if res.get("stopped"):
+            message = (
+                "Đã dừng đăng nhập Amazon."
+                if rec.stop_event.is_set()
                 else "Đã đóng cửa sổ đăng nhập Amazon."
-            ),
+            )
+            return {"stopped": True, "message": message}
+        return {
+            "message": f"Đã lưu phiên đăng nhập Amazon ({domain}).",
         }
 
     try:
-        job = job_manager.start_job("__amazon_auth__", "amazon_login", _runner)
+        job = job_manager.start_job(
+            AMAZON_AUTH_JOB_KEY, "amazon_login", _runner, request={"domain": domain}
+        )
     except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        raise HTTPException(status_code=409, detail="Đang có một phiên đăng nhập Amazon.") from exc
     return job.to_dict()
+
+
+@app.post("/api/amazon/login/stop")
+def api_amazon_login_stop() -> dict[str, bool]:
+    return {"stopped": job_manager.stop_book_job(AMAZON_AUTH_JOB_KEY)}
+
+
+def _require_amazon_login_idle() -> None:
+    if job_manager.get_active_for_book(AMAZON_AUTH_JOB_KEY):
+        raise HTTPException(
+            status_code=409,
+            detail="Đang chờ đăng nhập Amazon. Hãy hoàn tất hoặc bấm Dừng đăng nhập.",
+        )
 
 
 @app.post("/api/amazon/library")
 def api_amazon_library(req: AmazonDomainRequest) -> dict[str, Any]:
+    _require_amazon_login_idle()
     try:
         books = sync_kindle_library(
             domain=req.domain.strip() or "read.amazon.co.jp",
@@ -802,6 +1132,7 @@ def api_amazon_library(req: AmazonDomainRequest) -> dict[str, Any]:
 
 @app.post("/api/autopilot/run")
 def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
+    _require_amazon_login_idle()
     try:
         domain, asin = parse_kindle_target(req.kindle_input, req.domain)
     except ValueError as exc:
@@ -871,9 +1202,22 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
         if cap_res.get("stopped"):
             return {"stopped": True, "message": "Đã dừng trong lúc lấy trang sách."}
 
-        if req.capture_only:
+        if not cap_res.get("reached_end"):
             return {
-                "message": f"Đã lấy xong {cap_res.get('total_pages', 0)} trang sách về máy!",
+                "capture_incomplete": True,
+                "message": (
+                    f"Mới lấy được {cap_res.get('total_pages', 0)} trang; Kindle chưa xác nhận đã tới cuối sách. "
+                    "Chưa tạo EPUB hoàn chỉnh."
+                ),
+            }
+
+        if req.capture_only:
+            ws.cleanup_capture_state_backup()
+            return {
+                "message": (
+                    f"Đã lấy {cap_res.get('total_pages', 0)} trang từ Trang bìa đến cuối sách. "
+                    "Bạn có thể chạy OCR để xác minh nội dung trước khi tạo EPUB."
+                ),
             }
 
         total_in = stream_in_tok
@@ -887,14 +1231,51 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
                 total_out = stream_out_tok + int(ev["output_tokens"])
             progress_cb({**ev, "input_tokens": total_in, "output_tokens": total_out})
 
-        run_ocr_pipeline(
-            workspace=ws,
-            settings=settings,
-            provider_override=req.provider,
-            limit_pages=None if req.resume else req.max_pages,
-            stop_event=rec.stop_event,
-            progress_cb=_ocr_cb,
+        try:
+            run_ocr_pipeline(
+                workspace=ws,
+                settings=settings,
+                provider_override=req.provider,
+                limit_pages=None if req.resume else req.max_pages,
+                stop_event=rec.stop_event,
+                progress_cb=_ocr_cb,
+            )
+        except Exception:
+            ws.restore_capture_state_backup()
+            raise
+
+        coverage = validate_capture_files(
+            ws.merged_path, ws.cache_dir / "publisher_meta.json"
         )
+        if coverage.get("status") == "incomplete":
+            meta = ws.load_metadata()
+            meta.capture_start_verified = False
+            ws.save_metadata(meta)
+            ws.cleanup_capture_state_backup()
+            missing = ", ".join(coverage.get("missing_sections", []))
+            return {
+                "capture_incomplete": True,
+                "missing_sections": coverage.get("missing_sections", []),
+                "message": (
+                    "Đã tới cuối sách nhưng OCR không tìm thấy các chương đầu theo mục lục: "
+                    f"{missing}. Chưa tạo EPUB; hãy lấy lại từ Trang bìa."
+                ),
+            }
+        if coverage.get("status") == "verified":
+            meta = ws.load_metadata()
+            meta.capture_start_verified = True
+            meta.started_from_beginning = True
+            ws.save_metadata(meta)
+        elif not ws.load_metadata().capture_start_verified:
+            ws.cleanup_capture_state_backup()
+            return {
+                "capture_unverified": True,
+                "message": (
+                    "Đã tới cuối sách nhưng không đủ dữ liệu để xác minh các chương đầu. "
+                    "Chưa tạo EPUB; hãy kiểm tra mục lục Kindle rồi lấy lại từ Trang bìa."
+                ),
+            }
+        ws.cleanup_capture_state_backup()
 
         progress_cb({"phase": "building", "message": "Đang đóng gói file .EPUB bản gốc..."})
         orig_epub = build_epub_file(
@@ -922,20 +1303,99 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
                 out_t = ocr_out_snapshot + int(ev.get("output_tokens", 0))
                 progress_cb({**ev, "input_tokens": in_t, "output_tokens": out_t})
 
-            run_translation_pipeline(
-                workspace=ws,
-                settings=settings,
+            translation_id = req.translation_id or uuid.uuid4().hex[:12]
+            translation_request = TranslationRequest(
                 target_lang=req.target_lang,
-                provider_override=req.provider,
-                stop_event=rec.stop_event,
-                progress_cb=_tr_cb,
+                provider=req.provider,
+                translate_model=req.translate_model,
+                translation_style=req.translation_style,
+                resolved_translation_style=req.resolved_translation_style,
+                translation_id=translation_id,
             )
-            progress_cb({"phase": "building", "message": "Đang đóng gói file .EPUB bản dịch..."})
-            final_epub = build_epub_file(
-                workspace=ws,
-                mode="translated",
-                target_lang=req.target_lang,
+            _save_translation_run(
+                ws,
+                {
+                    "translation_id": translation_id,
+                    "target_lang": dst_lang,
+                    "status": "running",
+                    "request": translation_request.model_dump(),
+                    "created_at": utc_now_iso(),
+                    "updated_at": utc_now_iso(),
+                },
             )
+            try:
+                if req.translation_preview_first:
+                    sample = run_translation_preview(
+                        workspace=ws,
+                        settings=settings,
+                        target_lang=req.target_lang,
+                        provider_override=req.provider,
+                        model_override=req.translate_model or None,
+                        translation_style=req.translation_style,
+                    )
+                    _save_translation_run(
+                        ws,
+                        {
+                            "translation_id": translation_id,
+                            "target_lang": dst_lang,
+                            "status": "preview_ready",
+                            "request": translation_request.model_dump(),
+                            "provider": sample["provider"],
+                            "model": sample["model"],
+                            "resolved_translation_style": sample[
+                                "resolved_translation_style"
+                            ],
+                            "updated_at": utc_now_iso(),
+                        },
+                    )
+                    return {
+                        "output_epub": orig_epub.name,
+                        "translation_id": translation_id,
+                        "translation_preview": sample,
+                        "message": "Bản gốc đã xong. Hãy xem bản dịch thử trước khi dịch cả sách.",
+                    }
+
+                translated = run_translation_pipeline(
+                    workspace=ws,
+                    settings=settings,
+                    target_lang=req.target_lang,
+                    provider_override=req.provider,
+                    model_override=req.translate_model or None,
+                    translation_style=req.translation_style,
+                    resolved_translation_style=req.resolved_translation_style,
+                    translation_id=translation_id,
+                    stop_event=rec.stop_event,
+                    progress_cb=_tr_cb,
+                )
+                progress_cb({"phase": "building", "message": "Đang đóng gói file .EPUB bản dịch..."})
+                file_name = _publish_translation_version(ws, translated)
+                _save_translation_run(
+                    ws,
+                    {
+                        "translation_id": translation_id,
+                        "target_lang": dst_lang,
+                        "status": "completed",
+                        "request": translation_request.model_dump(),
+                        "provider": translated.provider,
+                        "model": translated.model,
+                        "resolved_translation_style": translated.resolved_translation_style,
+                        "filename": file_name,
+                        "updated_at": utc_now_iso(),
+                    },
+                )
+                final_epub = ws.exports_dir / file_name
+            except Exception:
+                _save_translation_run(
+                    ws,
+                    {
+                        "translation_id": translation_id,
+                        "target_lang": dst_lang,
+                        "status": "stopped" if rec.stop_event.is_set() else "failed",
+                        "request": translation_request.model_dump(),
+                        "updated_at": utc_now_iso(),
+                    },
+                )
+                raise
 
         return {
             "output_epub": final_epub.name,
@@ -943,7 +1403,9 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
         }
 
     try:
-        job = job_manager.start_job(ws.book_id, "autopilot", _runner)
+        job = job_manager.start_job(
+            ws.book_id, "autopilot", _runner, request=req.model_dump()
+        )
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

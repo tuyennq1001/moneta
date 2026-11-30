@@ -148,6 +148,7 @@ def build_epub_file(
     title_override: str | None = None,
     author_override: str | None = None,
     output_path: Path | None = None,
+    translated_doc_override: Path | None = None,
 ) -> Path:
     meta = workspace.load_metadata()
     book_title = (title_override or meta.title or workspace.book_id).strip()
@@ -174,7 +175,7 @@ def build_epub_file(
             pass
 
     if mode == "translated":
-        tr_path = workspace.translated_doc_path(target_lang)
+        tr_path = translated_doc_override or workspace.translated_doc_path(target_lang)
         if not tr_path.exists():
             raise RuntimeError(
                 f"Chưa có bản dịch '{target_lang}' ({tr_path.name}). Hãy chạy bước Dịch trước."
