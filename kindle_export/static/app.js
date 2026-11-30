@@ -50,6 +50,49 @@ let readerImgIdx = 0;
 let readerFontSize = 16;
 
 const $ = (id) => document.getElementById(id);
+const APP_THEME_STORAGE_KEY = "moneta-theme";
+
+function applyAppTheme(theme, persist = false) {
+  const activeTheme = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = activeTheme;
+  const nextThemeLabel = activeTheme === "dark"
+    ? "Chuyển sang giao diện sáng"
+    : "Chuyển sang giao diện tối";
+  const themeButton = $("themeToggleBtn");
+  if (themeButton) {
+    themeButton.title = nextThemeLabel;
+    themeButton.setAttribute("aria-label", nextThemeLabel);
+    $("themeIconSun").hidden = activeTheme !== "dark";
+    $("themeIconMoon").hidden = activeTheme !== "light";
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(APP_THEME_STORAGE_KEY, activeTheme);
+    } catch (_) {}
+  }
+}
+
+function initializeAppTheme() {
+  let savedTheme = "dark";
+  try {
+    savedTheme = localStorage.getItem(APP_THEME_STORAGE_KEY) || "dark";
+  } catch (_) {}
+  applyAppTheme(savedTheme);
+}
+
+initializeAppTheme();
+
+$("editionsMatrix").addEventListener("focusout", (event) => {
+  if (!event.target.matches(".edition-source-select")) return;
+  window.setTimeout(() => {
+    if (document.activeElement?.matches("#editionsMatrix .edition-source-select")) return;
+    if (currentView !== "detail" || !currentBookDetail) return;
+    renderEditionsMatrix(
+      currentBookDetail,
+      currentBookDetail.latest_job?.status === "running"
+    );
+  }, 0);
+});
 
 async function api(path, options = {}) {
   const resp = await fetch(path, options);
@@ -625,7 +668,10 @@ function renderDetailView() {
   );
   const translationPanelVisible = translationPanelState?.bookId === b.book_id &&
     Boolean($("editionsMatrix").querySelector(".translation-panel"));
-  if (!translationPanelVisible) {
+  const sourceSelectIsActive = document.activeElement?.matches(
+    "#editionsMatrix .edition-source-select"
+  );
+  if (!translationPanelVisible && !sourceSelectIsActive) {
     renderEditionsMatrix(b, isRunning);
   }
   updateMissingAiBanner();
@@ -1011,6 +1057,7 @@ function renderEditionsMatrix(b, isRunning) {
       renderEditionsMatrix(b, isRunning);
     });
   });
+
 
   document.querySelectorAll(".ed-preview-btn").forEach((btn) => {
     btn.addEventListener("click", () => openReader(btn.dataset.rmode));
@@ -1570,6 +1617,11 @@ function renderReaderImages() {
 }
 
 /* ================= EVENT LISTENERS ================= */
+$("themeToggleBtn").addEventListener("click", () => {
+  const currentTheme = document.documentElement.dataset.theme;
+  applyAppTheme(currentTheme === "dark" ? "light" : "dark", true);
+});
+
 $("navNewBookBtn").addEventListener("click", () => switchView("new"));
 $("toggleShelfBtn").addEventListener("click", () => {
   const p = $("shelfPanel");
