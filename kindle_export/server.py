@@ -74,6 +74,7 @@ from .translator import (
     audit_and_repair_japanese_residuals,
     run_translation_pipeline,
     run_translation_preview,
+    translate_book_title,
 )
 
 VI_LANG_LABELS = {
@@ -343,10 +344,13 @@ def _publish_translation_version(
     target_lang = sanitize_bcp47(translated.target_language)
     translation_id = translated.translation_id
     run_document = ws.translation_run_document_path(translation_id)
-    file_name = (
-        f"{slugify(ws.load_metadata().title, fallback=ws.book_id)}_"
-        f"{target_lang}_{translation_id}.epub"
+    current_title = ws.load_metadata().title.strip()
+    output_title = (
+        translated.translated_title.strip()
+        if translated.source_book_title.strip() == current_title
+        else current_title
     )
+    file_name = f"{slugify(output_title, fallback=ws.book_id)}_{target_lang}_{translation_id}.epub"
     final_epub = ws.exports_dir / file_name
     temp_epub = ws.exports_dir / f".{file_name}.tmp"
     try:
@@ -630,6 +634,140 @@ def api_translation_preview(book_id: str, req: TranslationRequest) -> dict[str, 
 @app.post("/api/books/{book_id}/translations")
 def api_start_translation(book_id: str, req: TranslationRequest) -> dict[str, Any]:
     return _start_translation_job(_resolve_book(book_id), req)
+
+
+@app.post("/api/books/{book_id}/translations/{target_lang}/translate-title")
+def api_translate_existing_book_title(book_id: str, target_lang: str) -> dict[str, Any]:
+    ws = _resolve_book(book_id)
+    lang = sanitize_bcp47(target_lang)
+    translated_path = ws.translated_doc_path(lang)
+    if not translated_path.is_file():
+        raise HTTPException(status_code=404, detail="Chưa có bản dịch để dịch tên sách.")
+    try:
+        current = TranslatedDocument.model_validate(
+            json.loads(translated_path.read_text(encoding="utf-8"))
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail="Không đọc được dữ liệu bản dịch.") from exc
+    if current.target_language.lower() != lang.lower():
+        raise HTTPException(status_code=409, detail="Ngôn ngữ bản dịch không khớp yêu cầu.")
+    source_title = ws.load_metadata().title.strip()
+    if (
+        current.translated_title.strip()
+        and current.source_book_title.strip() == source_title
+    ):
+        return {"translated_title": current.translated_title, "already_translated": True}
+
+    translation_id = uuid.uuid4().hex[:12]
+    now = utc_now_iso()
+    _save_translation_run(
+        ws,
+        {
+            "translation_id": translation_id,
+            "target_lang": lang,
+            "status": "running",
+            "request": {"target_lang": lang, "operation": "translate_title_only"},
+            "created_at": now,
+            "updated_at": now,
+        },
+    )
+
+    def _runner(rec: JobRecord, progress_cb) -> dict[str, Any]:
+        try:
+            latest = TranslatedDocument.model_validate(
+                json.loads(translated_path.read_text(encoding="utf-8"))
+            )
+            if (
+                latest.translated_title.strip()
+                and latest.source_book_title.strip() == source_title
+            ):
+                return {"translated_title": latest.translated_title, "already_translated": True}
+            settings = load_settings()
+            supported_providers = {"gemini_sub", "chatgpt_sub", "openai", "gemini"}
+            provider_override = latest.provider if latest.provider in supported_providers else None
+            adapter, provider_name = build_ai_adapter(settings, provider_override)
+            model_name = latest.model if provider_override else ""
+            if not model_name:
+                model_name = {
+                    "gemini_sub": settings.gemini_sub_model,
+                    "chatgpt_sub": settings.chatgpt_sub_model,
+                    "gemini": settings.gemini_translate_model,
+                    "openai": settings.openai_translate_model,
+                }.get(provider_name, "")
+            target_label = LANGUAGE_NAMES.get(lang.lower(), lang)
+            progress_cb(
+                {"phase": "translating", "message": f"Đang dịch tên sách sang {target_label}..."}
+            )
+            localized_title = translate_book_title(
+                adapter=adapter,
+                book_title=source_title,
+                target_lang=lang,
+                model=model_name,
+                translation_style=(latest.resolved_translation_style or latest.translation_style),
+                glossary=latest.glossary,
+            )
+            if rec.stop_event.is_set():
+                raise RuntimeError("Đã dừng dịch tên sách theo yêu cầu.")
+
+            updated = latest.model_copy(
+                update={
+                    "translation_id": translation_id,
+                    "created_at": utc_now_iso(),
+                    "translated_title": localized_title,
+                    "source_book_title": source_title,
+                }
+            )
+            atomic_write_json(
+                ws.translation_run_document_path(translation_id), updated.model_dump()
+            )
+            file_name = _publish_translation_version(ws, updated)
+            _save_translation_run(
+                ws,
+                {
+                    "translation_id": translation_id,
+                    "target_lang": lang,
+                    "status": "completed",
+                    "request": {"target_lang": lang, "operation": "translate_title_only"},
+                    "provider": latest.provider,
+                    "model": latest.model,
+                    "filename": file_name,
+                    "updated_at": utc_now_iso(),
+                },
+            )
+            return {"translated_title": localized_title, "output_epub": file_name}
+        except Exception:
+            _save_translation_run(
+                ws,
+                {
+                    "translation_id": translation_id,
+                    "target_lang": lang,
+                    "status": "stopped" if rec.stop_event.is_set() else "failed",
+                    "request": {"target_lang": lang, "operation": "translate_title_only"},
+                    "updated_at": utc_now_iso(),
+                },
+            )
+            raise
+
+    try:
+        job = job_manager.start_job(
+            ws.book_id,
+            "translation_title",
+            _runner,
+            request={"target_lang": lang, "translation_id": translation_id},
+        )
+    except RuntimeError as exc:
+        _save_translation_run(
+            ws,
+            {
+                "translation_id": translation_id,
+                "target_lang": lang,
+                "status": "failed",
+                "request": {"target_lang": lang, "operation": "translate_title_only"},
+                "updated_at": utc_now_iso(),
+            },
+        )
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"book_id": ws.book_id, "job": job.to_dict()}
 
 
 @app.post("/api/books/{book_id}/translations/{target_lang}/audit-repair")
@@ -1139,6 +1277,8 @@ def _blocks_to_preview_chapters(
     book_author: str = "",
     toc_ctx: dict[str, Any] | None = None,
     use_source_toc: bool = False,
+    source_title: str = "",
+    preferred_frontmatter_title: str = "",
 ) -> list[dict[str, Any]]:
     if not blocks:
         return []
@@ -1146,11 +1286,12 @@ def _blocks_to_preview_chapters(
     grouped = group_blocks_into_chapters(
         blocks=blocks,
         fallback_title=fallback_title,
-        book_title=fallback_title,
+        book_title=source_title or fallback_title,
         pub_title=str(ctx.get("pub_title") or ""),
         book_author=book_author or str(ctx.get("pub_author") or ""),
         publisher_toc=ctx.get("publisher_toc") or [],
         source_blocks=ctx.get("source_blocks") if use_source_toc else None,
+        preferred_frontmatter_title=preferred_frontmatter_title,
     )
 
     chapters: list[dict[str, Any]] = []
@@ -1213,19 +1354,49 @@ def api_preview_book(book_id: str, mode: str = "auto") -> dict[str, Any]:
 
     toc_ctx = load_book_toc_context(ws)
     chapters: list[dict[str, Any]] = []
+    display_title = summary["title"]
+    translated_title = ""
     is_partial_preview = False
     processed_pages = summary["page_count"]
 
     translated = translated_data.get(chosen)
     if translated and translated[0]:
+        translated_path = ws.translated_doc_path(chosen)
+        if translated_path.is_file():
+            try:
+                translated_doc = TranslatedDocument.model_validate(
+                    json.loads(translated_path.read_text(encoding="utf-8"))
+                )
+                if (
+                    translated_doc.target_language.lower() == chosen.lower()
+                    and translated_doc.source_book_title.strip() == summary["title"].strip()
+                ):
+                    translated_title = translated_doc.translated_title.strip()
+            except Exception:
+                translated_title = ""
+        if translated_title:
+            display_title = translated_title
         chapters = _blocks_to_preview_chapters(
-            ws.book_id, translated[0], summary["title"], summary["author"], toc_ctx, use_source_toc=True
+            ws.book_id,
+            translated[0],
+            display_title,
+            summary["author"],
+            toc_ctx,
+            use_source_toc=True,
+            source_title=summary["title"],
+            preferred_frontmatter_title=translated_title,
         )
         processed_pages = translated[1]
         is_partial_preview = translated[2]
     elif chosen == "original" and orig_blocks:
         chapters = _blocks_to_preview_chapters(
-            ws.book_id, orig_blocks, summary["title"], summary["author"], toc_ctx, use_source_toc=False
+            ws.book_id,
+            orig_blocks,
+            summary["title"],
+            summary["author"],
+            toc_ctx,
+            use_source_toc=False,
+            source_title=summary["title"],
         )
         processed_pages = orig_pages_done
         is_partial_preview = orig_partial
@@ -1239,7 +1410,9 @@ def api_preview_book(book_id: str, mode: str = "auto") -> dict[str, Any]:
 
     return {
         "book_id": ws.book_id,
-        "title": summary["title"],
+        "title": display_title,
+        "translated_title": translated_title,
+        "source_title": summary["title"],
         "author": summary["author"],
         "source_language": src_lang,
         "capture_state": summary["capture_state"],

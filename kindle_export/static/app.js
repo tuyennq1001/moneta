@@ -40,6 +40,7 @@ const SOURCE_VERSION_DATE_FORMATTER = new Intl.DateTimeFormat("vi-VN", {
 // Reader state
 let previewData = null;
 let readerMode = "auto";
+const readerTitleTranslationsPending = new Set();
 let readerChapterIdx = 0;
 let readerPageIdx = 0;
 let readerTotalPages = 1;
@@ -1209,6 +1210,50 @@ async function loadPreviewData() {
   );
   readerMode = previewData.active_mode;
   renderReader();
+  if (LANG_META[readerMode] && !previewData.translated_title) {
+    void ensureTranslatedReaderTitle(currentBookId, readerMode);
+  }
+}
+
+async function ensureTranslatedReaderTitle(bookId, targetLang) {
+  if (!bookId || !LANG_META[targetLang] || previewData?.translated_title) return;
+  const requestKey = `${bookId}:${targetLang}`;
+  if (readerTitleTranslationsPending.has(requestKey)) return;
+  readerTitleTranslationsPending.add(requestKey);
+  const status = $("readerAuditStatus");
+  status.hidden = false;
+  status.textContent = "Đang dịch tên sách sang ngôn ngữ bản dịch...";
+  try {
+    const started = await api(
+      `/api/books/${encodeURIComponent(bookId)}/translations/${encodeURIComponent(targetLang)}/translate-title`,
+      { method: "POST" }
+    );
+    if (started.translated_title) {
+      if (currentBookId === bookId && readerMode === targetLang) await loadPreviewData();
+      return;
+    }
+    const job = started.job || started;
+    const completed = await waitForJob(job, (current) => {
+      status.hidden = false;
+      status.textContent = current?.message || "Đang dịch tên sách...";
+    });
+    if (completed?.status !== "completed") {
+      throw new Error(completed?.error || completed?.message || "Không dịch được tên sách.");
+    }
+    if (currentBookId === bookId && readerMode === targetLang) {
+      await refreshCurrentBook();
+      await loadPreviewData();
+      status.hidden = false;
+      status.textContent = `Đã dịch tên sách: ${completed.result?.translated_title || "hoàn tất"}.`;
+    }
+  } catch (err) {
+    if (currentBookId === bookId && readerMode === targetLang) {
+      status.hidden = false;
+      status.textContent = `Chưa dịch được tên sách. Bấm Làm mới để thử lại: ${err.message}`;
+    }
+  } finally {
+    readerTitleTranslationsPending.delete(requestKey);
+  }
 }
 
 async function replaceAllInTranslation() {

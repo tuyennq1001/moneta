@@ -3,8 +3,14 @@ from __future__ import annotations
 import pytest
 
 from kindle_export.ai_providers import AIError
-from kindle_export.models import DocumentBlock
-from kindle_export.translator import audit_and_repair_japanese_residuals
+from kindle_export.config import AppSettings
+from kindle_export.models import DocumentBlock, MergedDocument
+from kindle_export.storage import BookWorkspace, document_fingerprint
+from kindle_export.translator import (
+    audit_and_repair_japanese_residuals,
+    run_translation_pipeline,
+    translate_book_title,
+)
 
 
 class _FakeAuditAdapter:
@@ -20,6 +26,62 @@ class _FakeAuditAdapter:
 
 def _block(text: str) -> DocumentBlock:
     return DocumentBlock(id="b1", type="paragraph", text=text)
+
+
+def test_book_title_translation_uses_the_structured_target_language_contract() -> None:
+    adapter = _FakeAuditAdapter(
+        [[{"id": "book-title", "text": "Chiến lược của người mẹ"}]]
+    )
+
+    title = translate_book_title(
+        adapter=adapter,
+        book_title="「勉強が得意な子」をつくるお母さんの戦略",
+        target_lang="vi",
+        model="test-model",
+    )
+
+    assert title == "Chiến lược của người mẹ"
+    assert "Translate readable Japanese wording" in adapter.prompts[0]
+    assert '"id": "book-title"' in adapter.prompts[0]
+    assert "Vietnamese" in adapter.prompts[0]
+
+
+def test_translation_pipeline_stores_localized_title_with_the_edition(tmp_path, monkeypatch) -> None:
+    import kindle_export.translator as translator
+
+    class _FakeTranslationAdapter:
+        def translate_batch(self, prompt: str, model: str = ""):
+            if '"id": "book-title"' in prompt:
+                return [{"id": "book-title", "text": "Chiến lược của người mẹ"}], 10, 2
+            return [{"id": "b1", "text": "Nội dung đã dịch."}], 20, 4
+
+    workspace = BookWorkspace(tmp_path / "title-pipeline-book")
+    workspace.ensure_dirs()
+    metadata = workspace.load_metadata()
+    metadata.title = "お母さんの戦略"
+    workspace.save_metadata(metadata)
+    blocks = [DocumentBlock(id="b1", type="paragraph", text="本文です。")]
+    source = MergedDocument(
+        book_id=workspace.book_id,
+        detected_language="ja",
+        content_fingerprint=document_fingerprint(blocks),
+        blocks=blocks,
+    )
+    monkeypatch.setattr(
+        translator, "build_ai_adapter", lambda *_: (_FakeTranslationAdapter(), "openai")
+    )
+
+    translated = run_translation_pipeline(
+        workspace,
+        AppSettings(),
+        target_lang="vi",
+        translation_style="natural",
+        source_document=source,
+    )
+
+    assert translated.translated_title == "Chiến lược của người mẹ"
+    assert translated.source_book_title == metadata.title
+    assert translated.blocks[0].text == "Nội dung đã dịch."
 
 
 def test_japanese_audit_repairs_only_ai_confirmed_translation_residue() -> None:

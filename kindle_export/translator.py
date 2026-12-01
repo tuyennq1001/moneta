@@ -282,6 +282,47 @@ INPUT BLOCKS JSON:
 """
 
 
+def translate_book_title(
+    adapter: Any,
+    book_title: str,
+    target_lang: str,
+    model: str,
+    translation_style: str = "natural",
+    glossary: list[dict[str, str]] | None = None,
+) -> str:
+    """Translate only a book's title using the same structured provider contract."""
+    source_title = (book_title or "").strip()
+    if not source_title:
+        raise AIError("Không có tên sách để dịch.")
+    target_label = LANGUAGE_NAMES.get(target_lang.lower().strip(), target_lang)
+    title_block = DocumentBlock(id="book-title", type="heading", level=1, text=source_title)
+    prompt = (
+        f"This single block is the book's title, not body text. Translate it into {target_label}. "
+        "Translate readable Japanese wording instead of copying it unchanged. Preserve proper names "
+        "and established brands with a natural target-language rendering. Return no explanation.\n\n"
+        + _build_translation_prompt(
+            batch=[title_block],
+            target_lang_label=target_label,
+            book_title=source_title,
+            rolling_context=[],
+            glossary=glossary,
+            translation_style=translation_style,
+        )
+    )
+    translated_items, _, _ = adapter.translate_batch(prompt, model=model)
+    translated_title = next(
+        (
+            str(item.get("text", "") or "").strip()
+            for item in translated_items
+            if str(item.get("id", "")) == title_block.id
+        ),
+        "",
+    )
+    if not translated_title:
+        raise AIError("AI không trả về tiêu đề sách đã dịch.")
+    return translated_title
+
+
 _JAPANESE_RUN_RE = re.compile(r"[ぁ-ゖァ-ヺ一-龯々〆ヵヶ]{2,}")
 
 
@@ -760,6 +801,47 @@ def run_translation_pipeline(
     glossary_sig = hashlib.sha1(
         json.dumps(glossary, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:8] if glossary else ""
+    source_fingerprint = merged.content_fingerprint or document_fingerprint(merged.blocks)
+    translated_title = ""
+    existing_title_path = workspace.translated_doc_path(target_code)
+    if existing_title_path.is_file():
+        try:
+            existing_translation = TranslatedDocument.model_validate(
+                json.loads(existing_title_path.read_text(encoding="utf-8"))
+            )
+            if (
+                existing_translation.target_language.lower() == target_code
+                and existing_translation.source_fingerprint == source_fingerprint
+                and existing_translation.source_book_title.strip() == meta.title.strip()
+            ):
+                translated_title = existing_translation.translated_title.strip()
+        except Exception:
+            pass
+    if not translated_title and meta.title.strip():
+        if progress_cb:
+            progress_cb(
+                {
+                    "phase": "translating",
+                    "message": f"Đang dịch tên sách sang {target_label}...",
+                }
+            )
+        try:
+            translated_title = translate_book_title(
+                adapter=adapter,
+                book_title=meta.title,
+                target_lang=target_code,
+                model=model_name,
+                translation_style=resolved_style,
+                glossary=glossary,
+            )
+        except Exception as exc:
+            if progress_cb:
+                progress_cb(
+                    {
+                        "phase": "translating",
+                        "message": f"Không dịch được tên sách; có thể thử lại sau: {exc}",
+                    }
+                )
     chapters = _split_into_chapters(merged.blocks)
     chapter_batches = [_make_batches(ch) for ch in chapters]
     total_batches = sum(len(b) for b in chapter_batches)
@@ -769,13 +851,15 @@ def run_translation_pipeline(
             book_id=workspace.book_id,
             source_language=merged.detected_language,
             target_language=target_code,
+            translated_title=translated_title,
+            source_book_title=meta.title.strip(),
             provider=provider_name,
             model=model_name,
             cover_rel_path=merged.cover_rel_path,
             translation_id=translation_id or uuid.uuid4().hex[:12],
             translation_style=translation_style,
             resolved_translation_style=resolved_style,
-            source_fingerprint=merged.content_fingerprint or document_fingerprint(merged.blocks),
+            source_fingerprint=source_fingerprint,
             source_version_id=merged.source_version_id,
             source_format=merged.source_format,
             quality_scan={"status": "not_applicable", "reason": "no_text_blocks"},
@@ -950,13 +1034,15 @@ def run_translation_pipeline(
         book_id=workspace.book_id,
         source_language=merged.detected_language,
         target_language=target_code,
+        translated_title=translated_title,
+        source_book_title=meta.title.strip(),
         provider=provider_name,
         model=model_name,
         translation_id=translation_id or uuid.uuid4().hex[:12],
         translation_style=translation_style,
         resolved_translation_style=resolved_style,
         cover_rel_path=merged.cover_rel_path,
-        source_fingerprint=merged.content_fingerprint or document_fingerprint(merged.blocks),
+        source_fingerprint=source_fingerprint,
         source_version_id=merged.source_version_id,
         source_format=merged.source_format,
         glossary=glossary,

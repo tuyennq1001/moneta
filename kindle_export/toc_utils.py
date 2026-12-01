@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -17,23 +18,52 @@ DEFAULT_INTRO_TITLES = {
 }
 
 _PURE_NUMBER_OR_SYMBOL_RE = re.compile(
-    r"^[\d０-９①-⑳\s\.\-–—\*※・\(\)（）\[\]【】:;：；/]+$"
+    r"^[\d０-９①-⑳零〇一二三四五六七八九十百\s\.\-–—\*※・\(\)（）\[\]【】:;：；/]+$"
 )
 _ROMAN_NUMERAL_RE = re.compile(r"^[IVXLCDMivxlcdm]{1,5}$")
-_LEADING_NUM_PREFIX_RE = re.compile(r"^(?:\d+[\.\):：\-]\s*|第\s*[\d一二三四五六七八九十百]+\s*[章節回部]\s*)")
+_LEADING_NUM_PREFIX_RE = re.compile(
+    r"^(?:序章\s*|(?:chapter|part|chương|chapitre|cap[ií]tulo|kapitel|capitolo|unit|lesson)\s*"
+    r"[0-9ivxlcdm]+[\.．:：\-–—]?\s*|제\s*[0-9０-９]+\s*장\s*|"
+    r"\d+[\.\):：\-]\s*|第\s*[\d０-９一二三四五六七八九十百〇零]+\s*[章節回部]\s*)",
+    re.IGNORECASE,
+)
 _STANDALONE_CHAPTER_RE = re.compile(
-    r"(?:第\s*[\d一二三四五六七八九十百〇零]+\s*[章節回部]|"
-    r"(?:chapter|part)\s+\d+)",
+    r"(?:第\s*[\d０-９一二三四五六七八九十百〇零]+\s*[章節回部]|"
+    r"(?:chapter|part|chương|chapitre|cap[ií]tulo|kapitel|capitolo|unit|lesson)\s*"
+    r"[0-9０-９ivxlcdm]+|제\s*[0-9０-９]+\s*장|序章|prologue)",
+    re.IGNORECASE,
+)
+_CHAPTER_NUM_PREFIX_RE = re.compile(
+    r"^(?:第\s*(?P<jp>[0-9０-９一二三四五六七八九十百〇零]+)\s*[章節回部]|"
+    r"(?:chapter|part|chương|chapitre|cap[ií]tulo|kapitel|capitolo|unit|lesson)\s*"
+    r"(?P<western>[0-9０-９ivxlcdm]+)|제\s*(?P<korean>[0-9０-９]+)\s*장)",
+    re.IGNORECASE,
+)
+_CHAPTER_MARKER_RE = re.compile(
+    r"(?:第\s*[0-9０-９一二三四五六七八九十百〇零]+\s*[章節回部]|"
+    r"(?:chapter|part|chương|chapitre|cap[ií]tulo|kapitel|capitolo|unit|lesson)\s*"
+    r"[0-9０-９ivxlcdm]+|제\s*[0-9０-９]+\s*장)",
     re.IGNORECASE,
 )
 
 _PRINTED_TOC_LABELS = {
     "contents",
     "tableofcontents",
+    "tabledesmatières",
+    "tabledesmatieres",
+    "sommaire",
+    "índice",
+    "indice",
+    "inhalt",
+    "sumário",
+    "sumario",
     "mụclục",
     "mucluc",
     "目次",
     "もくじ",
+    "目录",
+    "目錄",
+    "목차",
 }
 
 _SKIP_PUB_TOC_LABELS = _PRINTED_TOC_LABELS | {
@@ -82,6 +112,222 @@ def _compact_norm(text: str) -> str:
 def _strip_chapter_num_prefix(text: str) -> str:
     s = unicodedata.normalize("NFKC", text or "").strip()
     return _LEADING_NUM_PREFIX_RE.sub("", s).strip()
+
+
+def _chapter_number(label: str) -> str:
+    normalized = unicodedata.normalize("NFKC", label or "").strip()
+    match = _CHAPTER_NUM_PREFIX_RE.match(normalized)
+    if not match:
+        return ""
+    return match.group("jp") or match.group("western") or match.group("korean") or ""
+
+
+def _title_match_score(candidate: str, label: str) -> float:
+    candidate_norm = _compact_norm(candidate)
+    label_norm = _compact_norm(label)
+    if not candidate_norm or not label_norm:
+        return 0.0
+    if candidate_norm == label_norm:
+        return 1.0
+
+    candidate_no_prefix = _compact_norm(_strip_chapter_num_prefix(candidate))
+    label_no_prefix = _compact_norm(_strip_chapter_num_prefix(label))
+    if candidate_no_prefix and candidate_no_prefix == label_no_prefix:
+        return 0.99
+
+    label_raw = unicodedata.normalize("NFKC", label or "").strip().casefold()
+    candidate_raw = unicodedata.normalize("NFKC", candidate or "").strip().casefold()
+    if _STANDALONE_CHAPTER_RE.fullmatch(label_raw):
+        marker = re.escape(label_raw)
+        if re.match(rf"^{marker}(?=$|[\s:：.、,，;；\-–—])", candidate_raw):
+            return 0.96
+        remainder = re.match(rf"^{marker}(.+)$", candidate_raw)
+        if remainder and remainder.group(1)[0] not in "のはがをにでとへもや":
+            return 0.93
+    separator = r"[\s:：.、,，;；\-–—]"
+    if len(label_norm) >= 5 and re.match(
+        rf"^{re.escape(label_raw)}{separator}", candidate_raw
+    ):
+        return 0.92
+    if len(label_norm) >= 5 and re.search(
+        rf"{separator}{re.escape(label_raw)}$", candidate_raw
+    ):
+        return 0.92
+
+    if min(len(candidate_no_prefix), len(label_no_prefix)) < 12:
+        return 0.0
+    ratio = SequenceMatcher(
+        None, candidate_no_prefix, label_no_prefix, autojunk=False
+    ).ratio()
+    return ratio if ratio >= 0.90 else 0.0
+
+
+def _block_text_offsets(
+    blocks: list[DocumentBlock], src_by_id: dict[str, DocumentBlock]
+) -> tuple[list[int], int]:
+    offsets: list[int] = []
+    total = 0
+    for block in blocks:
+        offsets.append(total)
+        source_block = src_by_id.get(block.id, block)
+        total += len(source_block.text)
+        total += sum(len(cell) for row in source_block.table_rows for cell in row)
+    return offsets, total
+
+
+def _publisher_toc_position(entry: dict[str, Any]) -> int | None:
+    try:
+        position = int(entry.get("tocPositionId"))
+    except (TypeError, ValueError):
+        return None
+    return position if position > 0 else None
+
+
+def _is_chapter_marker(text: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", text or "").strip()
+    return bool(_STANDALONE_CHAPTER_RE.fullmatch(normalized))
+
+
+def _is_explicit_chapter_heading(text: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", text or "").strip()
+    if normalized.startswith("序章"):
+        return True
+    return bool(_CHAPTER_MARKER_RE.match(normalized)) or bool(
+        re.match(
+            r"^prologue(?:$|[\s:：.、,，;；\-–—])",
+            normalized,
+            flags=re.IGNORECASE,
+        )
+    )
+
+
+def _heading_candidates(
+    blocks: list[DocumentBlock],
+    start_idx: int,
+    src_by_id: dict[str, DocumentBlock],
+) -> list[tuple[int, str]]:
+    block = blocks[start_idx]
+    source_text = src_by_id.get(block.id, block).text.strip()
+    displayed_text = block.text.strip()
+    is_chapter_marker = _is_chapter_marker(source_text)
+    is_short_paragraph_title = (
+        block.type == "paragraph"
+        and 0 < len(source_text) <= 120
+        and not re.search(r"[。.!?！？]$", source_text)
+    )
+    if block.type != "heading" and not is_chapter_marker and not is_short_paragraph_title:
+        return []
+
+    candidates = [(start_idx, source_text), (start_idx, displayed_text)]
+    joined_source = source_text
+    joined_displayed = displayed_text
+    for idx in range(start_idx + 1, min(len(blocks), start_idx + 4)):
+        following = blocks[idx]
+        source_following = src_by_id.get(following.id, following).text.strip()
+        if not source_following or len(joined_source) + len(source_following) > 240:
+            break
+        if following.type == "heading":
+            if _is_explicit_chapter_heading(source_following):
+                break
+            joined_source = f"{joined_source} {source_following}".strip()
+            joined_displayed = f"{joined_displayed} {following.text.strip()}".strip()
+            candidates.extend(
+                [(start_idx, joined_source), (start_idx, joined_displayed)]
+            )
+            continue
+        if is_chapter_marker and following.type == "paragraph":
+            joined_source = f"{joined_source} {source_following}".strip()
+            joined_displayed = f"{joined_displayed} {following.text.strip()}".strip()
+            candidates.extend(
+                [(start_idx, joined_source), (start_idx, joined_displayed)]
+            )
+        break
+    return candidates
+
+
+def _find_pub_match(
+    label: str,
+    blocks: list[DocumentBlock],
+    src_by_id: dict[str, DocumentBlock],
+    search_start: int,
+    toc_pages: set[str],
+) -> tuple[int, float] | None:
+    for idx in range(max(0, search_start), len(blocks)):
+        blk = blocks[idx]
+        source_text = src_by_id.get(blk.id, blk).text.strip()
+        if blk.type == "paragraph" and not _is_chapter_marker(source_text):
+            if any(
+                _title_match_score(candidate, label) >= 0.99
+                for candidate in (source_text, blk.text.strip())
+            ):
+                return idx, 1.0
+            continue
+        if toc_pages and blk.source_pages and all(p in toc_pages for p in blk.source_pages):
+            continue
+        best_score = 0.0
+        for _, candidate in _heading_candidates(blocks, idx, src_by_id):
+            score = _title_match_score(candidate, label)
+            best_score = max(best_score, score)
+        if best_score >= 0.90:
+            return idx, best_score
+    return None
+
+
+def _heading_display_title(
+    blocks: list[DocumentBlock],
+    start_idx: int,
+    src_by_id: dict[str, DocumentBlock],
+    label: str,
+    *,
+    positional_fallback: bool = False,
+) -> str:
+    first = blocks[start_idx]
+    display_parts = [first.text.strip()]
+    source_first = src_by_id.get(first.id, first).text.strip()
+    first_is_marker = _is_chapter_marker(source_first)
+    first_already_matches = _title_match_score(source_first, label) >= 0.90
+    if not first_already_matches and (
+        first_is_marker or _is_explicit_chapter_heading(source_first)
+    ):
+        source_parts = [source_first]
+        for following in blocks[start_idx + 1 : min(len(blocks), start_idx + 4)]:
+            source_text = src_by_id.get(following.id, following).text.strip()
+            if not source_text or len(" ".join(display_parts)) + len(source_text) > 240:
+                break
+            if _is_explicit_chapter_heading(source_text):
+                break
+            can_join = following.type == "heading" or (
+                first_is_marker and following.type == "paragraph" and len(source_text) <= 180
+            )
+            if not can_join:
+                break
+            candidate_source = " ".join([*source_parts, source_text])
+            if _title_match_score(candidate_source, label) >= 0.90 or first_is_marker:
+                display_parts.append(following.text.strip())
+                source_parts.append(source_text)
+                if (
+                    following.type != "heading"
+                    or _title_match_score(candidate_source, label) >= 0.90
+                ):
+                    break
+            elif not first_is_marker:
+                break
+
+    display_title = " ".join(part for part in display_parts if part).strip()
+    translated = any(
+        block.id in src_by_id
+        and _compact_norm(block.text) != _compact_norm(src_by_id[block.id].text)
+        for block in blocks[start_idx : min(len(blocks), start_idx + len(display_parts))]
+    )
+    if positional_fallback and not translated:
+        return label or display_title
+
+    number = _chapter_number(label)
+    if number and not _CHAPTER_MARKER_RE.match(
+        unicodedata.normalize("NFKC", display_title)
+    ):
+        return f"{number}. {display_title}".strip()
+    return display_title or label
 
 
 def is_noise_heading(text: str) -> bool:
@@ -171,88 +417,14 @@ def _match_pub_toc_entry(
     search_start: int,
     toc_pages: set[str],
 ) -> int | None:
-    target_norm = _compact_norm(label)
-    target_no_num = _compact_norm(_strip_chapter_num_prefix(label))
-    if not target_norm:
-        return None
-    chapter_marker = bool(
-        re.fullmatch(
-            r"第\s*[\d一二三四五六七八九十百〇零]+\s*[章節回部]"
-            r"|(?:chapter|part)\s+\d+",
-            unicodedata.normalize("NFKC", label).strip(),
-            flags=re.IGNORECASE,
-        )
-    )
-
-    # Match publisher labels exactly after normalization. Loose substring matches
-    # can bind a chapter to a repeated book-title heading or the wrong chapter.
-    for idx in range(search_start, len(blocks)):
-        blk = blocks[idx]
-        if blk.type != "heading":
-            continue
-        if toc_pages and blk.source_pages and all(p in toc_pages for p in blk.source_pages):
-            continue
-        src_txt = src_by_id[blk.id].text if blk.id in src_by_id else blk.text
-        candidates = [src_txt, blk.text]
-        normalized_heading = unicodedata.normalize("NFKC", src_txt).strip()
-        if (
-            _STANDALONE_CHAPTER_RE.fullmatch(normalized_heading)
-            and idx + 1 < len(blocks)
-        ):
-            following = blocks[idx + 1]
-            source_following = src_by_id.get(following.id, following)
-            following_text = source_following.text.strip()
-            if following.type == "paragraph" and 0 < len(following_text) <= 180:
-                candidates.append(f"{src_txt} {following_text}")
-        for cand_txt in candidates:
-            c_norm = _compact_norm(cand_txt)
-            c_no_num = _compact_norm(_strip_chapter_num_prefix(cand_txt))
-            if not c_norm:
-                continue
-            if c_norm == target_norm or (target_no_num and c_no_num == target_no_num):
-                return idx
-            candidate = unicodedata.normalize("NFKC", cand_txt).strip()
-            marker = unicodedata.normalize("NFKC", label).strip()
-            if marker and re.search(
-                rf"(?:^|[\s:：.、,，;；\-–—]){re.escape(marker)}$",
-                candidate,
-                flags=re.IGNORECASE,
-            ):
-                return idx
-            if chapter_marker:
-                if re.match(
-                    rf"^{re.escape(marker)}(?=$|[\s:：.、,，;；\-–—])",
-                    candidate,
-                    flags=re.IGNORECASE,
-                ):
-                    return idx
-    return None
-
-
-def _publisher_entry_title(
-    blocks: list[DocumentBlock], matched_idx: int, src_by_id: dict[str, DocumentBlock]
-) -> str:
-    heading = blocks[matched_idx]
-    source_heading = src_by_id.get(heading.id, heading)
-    if not _STANDALONE_CHAPTER_RE.fullmatch(
-        unicodedata.normalize("NFKC", source_heading.text).strip()
-    ) or matched_idx + 1 >= len(blocks):
-        return heading.text.strip()
-
-    following = blocks[matched_idx + 1]
-    source_following = src_by_id.get(following.id, following)
-    following_text = source_following.text.strip()
-    if (
-        following.type != "paragraph"
-        or not following_text
-        or len(following_text) > 180
-    ):
-        return heading.text.strip()
-    return f"{heading.text.strip()} {following.text.strip()}"
+    match = _find_pub_match(label, blocks, src_by_id, search_start, toc_pages)
+    return match[0] if match else None
 
 
 def _find_printed_toc_pages(
-    blocks: list[DocumentBlock], src_by_id: dict[str, DocumentBlock]
+    blocks: list[DocumentBlock],
+    src_by_id: dict[str, DocumentBlock],
+    publisher_toc: list[dict[str, Any]] | None = None,
 ) -> set[str]:
     toc_pages: set[str] = set()
     for i, blk in enumerate(blocks):
@@ -272,6 +444,57 @@ def _find_printed_toc_pages(
                     break
                 if nb.source_pages:
                     toc_pages.update(nb.source_pages)
+
+    # Some OCR outputs omit the printed "Contents/目次" title. Detect an early
+    # page containing several distinct publisher TOC labels so those duplicates
+    # cannot steal the chapter boundary from the actual body headings.
+    labels = [
+        str(entry.get("label") or "").strip()
+        for entry in _flatten_publisher_toc(publisher_toc or [])
+        if str(entry.get("label") or "").strip()
+        and _compact_norm(str(entry.get("label") or "").strip()) not in _SKIP_PUB_TOC_LABELS
+    ]
+    if labels:
+        page_order: list[str] = []
+        for block in blocks:
+            for page in block.source_pages:
+                if page not in page_order:
+                    page_order.append(page)
+        early_pages = set(page_order[: max(1, (len(page_order) * 2 + 4) // 5)])
+        page_hits: dict[str, set[str]] = {}
+        for block in blocks:
+            if block.type not in {"heading", "paragraph"} or len(block.text.strip()) > 180:
+                continue
+            page_set = set(block.source_pages) & early_pages
+            if not page_set:
+                continue
+            texts = [block.text.strip()]
+            if block.id in src_by_id:
+                texts.append(src_by_id[block.id].text.strip())
+            for raw_text in texts:
+                candidate = unicodedata.normalize("NFKC", raw_text).strip()
+                candidate = re.sub(
+                    r"(?:[.…·•_]{2,}|\.{2,})\s*[0-9０-９ivxlcdm]+\s*$", "", candidate,
+                    flags=re.IGNORECASE,
+                )
+                candidate = re.sub(r"\s+[0-9０-９]{1,4}$", "", candidate).strip()
+                for label in labels:
+                    if _title_match_score(candidate, label) >= 0.90:
+                        for page in page_set:
+                            page_hits.setdefault(page, set()).add(_compact_norm(label))
+
+        for page, hits in page_hits.items():
+            if len(hits) >= 3:
+                toc_pages.add(page)
+        ordered_early = [page for page in page_order if page in early_pages]
+        cluster: list[str] = []
+        for page in ordered_early + [""]:
+            if page and len(page_hits.get(page, set())) >= 2:
+                cluster.append(page)
+                continue
+            if len(cluster) >= 2 and sum(len(page_hits.get(p, set())) for p in cluster) >= 5:
+                toc_pages.update(cluster)
+            cluster = []
     return toc_pages
 
 
@@ -308,15 +531,14 @@ def _build_chapters_from_publisher_toc(
     title_candidates: list[str],
     author_candidates: list[str],
     toc_pages: set[str],
+    preferred_frontmatter_title: str = "",
 ) -> list[tuple[str, list[DocumentBlock]]] | None:
     if not publisher_toc:
         return None
 
-    search_start = 0
-    split_points: list[tuple[int, str]] = []  # (start_block_idx, chapter_title)
-    seen_labels: set[str] = set()
+    toc_items: list[dict[str, Any]] = []
+    seen_entries: set[tuple[str, int | None]] = set()
     title_norms = {_compact_norm(title) for title in title_candidates if _compact_norm(title)}
-
     for entry in _flatten_publisher_toc(publisher_toc):
         label = str(entry.get("label") or "").strip()
         label_norm = _compact_norm(label)
@@ -324,35 +546,151 @@ def _build_chapters_from_publisher_toc(
             not label_norm
             or label_norm in _SKIP_PUB_TOC_LABELS
             or label_norm in title_norms
-            or label_norm in seen_labels
         ):
             continue
-        seen_labels.add(label_norm)
-        matched_idx = _match_pub_toc_entry(
-            label=label,
-            blocks=blocks,
-            src_by_id=src_by_id,
-            search_start=search_start,
-            toc_pages=toc_pages,
+        position = _publisher_toc_position(entry)
+        if position is not None:
+            unique_key = (label_norm, position)
+            if unique_key in seen_entries:
+                continue
+            seen_entries.add(unique_key)
+        toc_items.append(
+            {"label": label, "position": position, "match_idx": None, "direct_match": False}
         )
-        if matched_idx is None:
+
+    # First align every label that has a textual counterpart. These anchors allow
+    # Kindle's source offsets to locate entries whose headings OCR could not read.
+    search_start = 0
+    for item in toc_items:
+        match = _find_pub_match(
+            item["label"], blocks, src_by_id, search_start, toc_pages
+        )
+        if match is not None:
+            item["match_idx"] = match[0]
+            item["direct_match"] = True
+            search_start = match[0] + 1
+
+    offsets, total_chars = _block_text_offsets(blocks, src_by_id)
+    anchors: list[tuple[int, int, int]] = []  # publisher position, OCR offset, block index
+    for item in toc_items:
+        if item["match_idx"] is not None and item["position"] is not None:
+            anchors.append(
+                (item["position"], offsets[item["match_idx"]], item["match_idx"])
+            )
+    anchors.sort(key=lambda anchor: anchor[0])
+    monotonic_anchors: list[tuple[int, int, int]] = []
+    for anchor in anchors:
+        if monotonic_anchors and (
+            anchor[0] <= monotonic_anchors[-1][0]
+            or anchor[1] <= monotonic_anchors[-1][1]
+        ):
             continue
+        monotonic_anchors.append(anchor)
 
+    def project_position(position: int) -> float | None:
+        if not monotonic_anchors:
+            return None
+        if len(monotonic_anchors) == 1:
+            max_position = max(
+                (item["position"] for item in toc_items if item["position"] is not None),
+                default=0,
+            )
+            if max_position <= 0 or total_chars <= 0:
+                return None
+            slope = total_chars / max_position
+            if not 0.5 <= slope <= 2.0:
+                return None
+            anchor_position, anchor_offset, _ = monotonic_anchors[0]
+            intercept = anchor_offset - slope * anchor_position
+            if abs(intercept) > max(1500, total_chars * 0.08):
+                return None
+            return intercept + position * slope
+
+        for left, right in zip(monotonic_anchors, monotonic_anchors[1:]):
+            if left[0] <= position <= right[0]:
+                slope = (right[1] - left[1]) / (right[0] - left[0])
+                if not 0.25 <= slope <= 4.0:
+                    return None
+                return left[1] + (position - left[0]) * slope
+
+        # Extrapolate only from the closest two known anchors and only when their
+        # offset scale is plausible. This handles missing headings near either end
+        # without guessing from the book's total length alone.
+        pair = monotonic_anchors[:2] if position < monotonic_anchors[0][0] else monotonic_anchors[-2:]
+        left, right = pair
+        slope = (right[1] - left[1]) / (right[0] - left[0])
+        if not 0.25 <= slope <= 4.0:
+            return None
+        return left[1] + (position - left[0]) * slope
+
+    heading_positions: list[tuple[int, int]] = []
+    for idx in range(len(blocks)):
+        if toc_pages and blocks[idx].source_pages and all(
+            page in toc_pages for page in blocks[idx].source_pages
+        ):
+            continue
+        if _heading_candidates(blocks, idx, src_by_id):
+            heading_positions.append((idx, offsets[idx]))
+
+    tolerance = max(180, min(1200, int(total_chars * 0.015)))
+    already_used = {item["match_idx"] for item in toc_items if item["match_idx"] is not None}
+    for item_idx, item in enumerate(toc_items):
+        if item["match_idx"] is not None or item["position"] is None:
+            continue
+        expected = project_position(item["position"])
+        if expected is None:
+            continue
+        previous_idx = max(
+            (prior["match_idx"] for prior in toc_items[:item_idx] if prior["match_idx"] is not None),
+            default=-1,
+        )
+        next_idx = min(
+            (later["match_idx"] for later in toc_items[item_idx + 1 :] if later["match_idx"] is not None),
+            default=len(blocks),
+        )
+        choices = [
+            (abs(offset - expected), idx)
+            for idx, offset in heading_positions
+            if previous_idx < idx < next_idx and idx not in already_used
+        ]
+        if not choices:
+            continue
+        distance, matched_idx = min(choices)
+        if distance <= tolerance:
+            item["match_idx"] = matched_idx
+            already_used.add(matched_idx)
+
+    split_points: list[tuple[int, str]] = []
+    previous_start = -1
+    for item in toc_items:
+        matched_idx = item["match_idx"]
+        if matched_idx is None or matched_idx <= previous_start:
+            continue
+        label = item["label"]
         start_idx = matched_idx
-        ch_title = _publisher_entry_title(blocks, matched_idx, src_by_id) or label
-        # Include immediately preceding standalone chapter number heading (e.g., "1" before "Where the $100 Million Came From")
-        if matched_idx > search_start and blocks[matched_idx - 1].type == "heading":
-            prev_txt = blocks[matched_idx - 1].text.strip()
-            if is_noise_heading(prev_txt) and _PURE_NUMBER_OR_SYMBOL_RE.fullmatch(prev_txt):
-                start_idx = matched_idx - 1
-                num_clean = prev_txt.strip(" .")
-                if num_clean and not re.match(
-                    rf"^{re.escape(num_clean)}(?:\s*[\.\):：\-]|\s|$)", ch_title
-                ):
-                    ch_title = f"{num_clean}. {ch_title}"
+        ch_title = _heading_display_title(
+            blocks,
+            matched_idx,
+            src_by_id,
+            label,
+            positional_fallback=not item["direct_match"],
+        ) or label
 
+        # Some OCR engines emit a standalone number immediately before the title.
+        if matched_idx > 0 and blocks[matched_idx - 1].type == "heading":
+            previous_text = blocks[matched_idx - 1].text.strip()
+            if is_noise_heading(previous_text) and _PURE_NUMBER_OR_SYMBOL_RE.fullmatch(previous_text):
+                start_idx = matched_idx - 1
+                number = previous_text.strip(" .")
+                if number and not re.match(rf"^{re.escape(number)}(?:[ .):：\-]|$)", ch_title):
+                    ch_title = f"{number}. {ch_title}"
+        elif matched_idx > 0 and _is_chapter_marker(blocks[matched_idx - 1].text.strip()):
+            start_idx = matched_idx - 1
+
+        if start_idx <= previous_start:
+            continue
         split_points.append((start_idx, ch_title))
-        search_start = matched_idx + 1
+        previous_start = start_idx
 
     if len(split_points) < 2:
         return None
@@ -368,6 +706,7 @@ def _build_chapters_from_publisher_toc(
             title_candidates=title_candidates,
             author_candidates=author_candidates,
             toc_pages=toc_pages,
+            preferred_frontmatter_title=preferred_frontmatter_title,
         )
         chapters.extend(front_chapters)
 
@@ -387,6 +726,7 @@ def _group_frontmatter_cleanly(
     title_candidates: list[str],
     author_candidates: list[str],
     toc_pages: set[str],
+    preferred_frontmatter_title: str = "",
 ) -> list[tuple[str, list[DocumentBlock]]]:
     """Collapse cover/repeated title pages/printed TOC into one intro section while keeping
     real frontmatter chapters (Foreword, Acknowledgments, Preface) if present."""
@@ -395,20 +735,36 @@ def _group_frontmatter_cleanly(
     title_heading_found = False
     # Prefer translated frontmatter title heading if it matches the book title
     for fb in front_blocks[:4]:
-        if fb.type == "heading" and fb.text.strip() and _matches_any_meta(fb.text, title_candidates):
-            cur_title = fb.text.strip().rstrip(":：")
+        in_toc = bool(
+            toc_pages and fb.source_pages and all(page in toc_pages for page in fb.source_pages)
+        )
+        if (
+            fb.type == "heading"
+            and fb.text.strip()
+            and not in_toc
+            and _matches_any_meta(fb.text, title_candidates)
+        ):
+            cur_title = (
+                preferred_frontmatter_title
+                or fb.text.strip().rstrip(":：")
+            )
             title_heading_found = True
             break
     if not title_heading_found:
         # If OCR starts mid-book, name the captured fragment from its own first heading
         # instead of presenting the publisher's Japanese book title as a TOC chapter.
-        cur_title = next(
+        cur_title = preferred_frontmatter_title or next(
             (
                 fb.text.strip()
                 for fb in front_blocks
                 if fb.type == "heading"
                 and fb.text.strip()
                 and not is_noise_heading(fb.text)
+                and not (
+                    toc_pages
+                    and fb.source_pages
+                    and all(page in toc_pages for page in fb.source_pages)
+                )
                 and _compact_norm(fb.text) not in _FRONTMATTER_SECTION_LABELS
             ),
             fallback_title,
@@ -451,6 +807,7 @@ def group_blocks_into_chapters(
     book_author: str = "",
     publisher_toc: list[dict[str, Any]] | None = None,
     source_blocks: list[DocumentBlock] | None = None,
+    preferred_frontmatter_title: str = "",
 ) -> list[tuple[str, list[DocumentBlock]]]:
     """Group DocumentBlocks into clean logical chapters for both EPUB TOC and Reader UI.
 
@@ -463,10 +820,12 @@ def group_blocks_into_chapters(
         return [(fallback_title, [])]
 
     src_by_id = {b.id: b for b in source_blocks} if source_blocks else {}
-    toc_pages = _find_printed_toc_pages(blocks, src_by_id)
+    toc_pages = _find_printed_toc_pages(blocks, src_by_id, publisher_toc)
     title_candidates = _collect_title_candidates(
         blocks, src_by_id, fallback_title, book_title, pub_title
     )
+    if preferred_frontmatter_title:
+        title_candidates.append(preferred_frontmatter_title)
     author_candidates = [book_author] if book_author and book_author not in ("Unknown", "Kindle") else []
 
     if publisher_toc:
@@ -478,6 +837,7 @@ def group_blocks_into_chapters(
             title_candidates=title_candidates,
             author_candidates=author_candidates,
             toc_pages=toc_pages,
+            preferred_frontmatter_title=preferred_frontmatter_title,
         )
         if pub_chapters:
             return pub_chapters
@@ -501,9 +861,16 @@ def group_blocks_into_chapters(
     i = 0
     while i < len(blocks):
         blk = blocks[i]
-        if blk.type == "heading" and blk.level in split_levels and blk.text.strip():
+        if blk.type == "heading" and blk.text.strip():
             txt = blk.text.strip()
             src_txt = src_by_id[blk.id].text if blk.id in src_by_id else txt
+            is_explicit_chapter = _is_explicit_chapter_heading(txt) or _is_explicit_chapter_heading(
+                src_txt
+            )
+            if blk.level not in split_levels and not is_explicit_chapter:
+                cur_blocks.append(blk)
+                i += 1
+                continue
             in_toc = bool(
                 toc_pages
                 and blk.source_pages
@@ -521,7 +888,14 @@ def group_blocks_into_chapters(
                     _PURE_NUMBER_OR_SYMBOL_RE.fullmatch(txt)
                     and i + 1 < len(blocks)
                     and blocks[i + 1].type == "heading"
-                    and blocks[i + 1].level in split_levels
+                    and (
+                        blocks[i + 1].level in split_levels
+                        or _is_explicit_chapter_heading(blocks[i + 1].text)
+                        or (
+                            blocks[i + 1].id in src_by_id
+                            and _is_explicit_chapter_heading(src_by_id[blocks[i + 1].id].text)
+                        )
+                    )
                     and not is_noise_heading(blocks[i + 1].text)
                 ):
                     next_txt = blocks[i + 1].text.strip()
@@ -557,7 +931,7 @@ def group_blocks_into_chapters(
                 used_title_chapter = True
                 if cur_blocks:
                     raw_chapters.append((cur_title, cur_blocks))
-                cur_title = txt
+                cur_title = preferred_frontmatter_title or txt
                 cur_blocks = [blk]
                 i += 1
                 continue

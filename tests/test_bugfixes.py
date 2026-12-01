@@ -117,6 +117,229 @@ def test_publisher_toc_does_not_use_ambiguous_substring_match():
 def test_publisher_toc_matches_chapter_marker_before_heading_title():
     blocks = [_h(1, "第一章　旅立ち")]
     assert _match_pub_toc_entry("第一章", blocks, {}, 0, set()) == 0
+    assert _match_pub_toc_entry("第一章", [_h(2, "第一章旅立ち")], {}, 0, set()) == 0
+
+
+def test_publisher_toc_rejoins_heading_fragments_without_joining_next_chapter():
+    blocks = [
+        _h(1, "第1章"),
+        _h(2, "旅立ち"),
+        _h(3, "第2章 次の旅"),
+    ]
+
+    chapters = group_blocks_into_chapters(
+        blocks,
+        publisher_toc=[
+            {"label": "第1章旅立ち"},
+            {"label": "第2章 次の旅"},
+        ],
+    )
+
+    assert [title for title, _ in chapters] == ["第1章 旅立ち", "第2章 次の旅"]
+
+
+def test_publisher_toc_preserves_repeated_titles_at_distinct_positions():
+    blocks = [
+        _h(1, "Introduction"),
+        _p(2, "First introduction." * 10),
+        _h(3, "Introduction"),
+        _p(4, "Second introduction." * 10),
+    ]
+
+    chapters = group_blocks_into_chapters(
+        blocks,
+        publisher_toc=[{"label": "Introduction"}, {"label": "Introduction"}],
+    )
+
+    assert len(chapters) == 2
+    assert [chapter[1][0].id for chapter in chapters] == ["b1", "b3"]
+
+
+def test_translated_book_title_replaces_japanese_frontmatter_and_toc_root():
+    source = [
+        _h(1, "公立小・中・高から東大に合格した３兄弟の母は何をしたのか？", page="page_0001.png"),
+        _h(2, "はじめに", page="page_0002.png"),
+        _p(3, "前書きの本文。" * 8).model_copy(update={"source_pages": ["page_0002.png"]}),
+        _h(4, "第1章 本で学ばせてから", page="page_0005.png"),
+        _p(5, "第一章の本文。" * 8).model_copy(update={"source_pages": ["page_0005.png"]}),
+        _h(6, "第2章 上手に誘導する", page="page_0010.png"),
+    ]
+    translated = [
+        block.model_copy(
+            update={
+                "text": {
+                    "はじめに": "Lời mở đầu",
+                    "第1章 本で学ばせてから": "Chương 1: Học qua sách trước",
+                    "第2章 上手に誘導する": "Chương 2: Định hướng khéo léo",
+                }.get(block.text, block.text)
+            }
+        )
+        for block in source
+    ]
+    localized_title = "Người mẹ có ba con trai đỗ Đại học Tokyo"
+
+    chapters = group_blocks_into_chapters(
+        translated,
+        fallback_title=localized_title,
+        book_title="公立小・中・高から東大に合格した３兄弟の母は何をしたのか？",
+        pub_title="公立小・中・高から東大に合格した３兄弟の母は何をしたのか？",
+        publisher_toc=[
+            {"label": "公立小・中・高から東大に合格した３兄弟の母は何をしたのか？"},
+            {"label": "第1章 本で学ばせてから"},
+            {"label": "第2章 上手に誘導する"},
+        ],
+        source_blocks=source,
+        preferred_frontmatter_title=localized_title,
+    )
+
+    assert chapters[0][0] == localized_title
+    assert all("公立小" not in title for title, _ in chapters)
+    assert "Lời mở đầu" in [title for title, _ in chapters]
+
+
+def test_publisher_positions_restore_chapters_when_ocr_misses_their_titles():
+    first = _h(1, "第1章 はじめの一歩")
+    first_body = _p(2, "第一章の本文。" * 12)
+    missed = _h(3, "OCRで読み取れなかった見出し")
+    missed_body = _p(4, "第二章の本文。" * 12)
+    last = _h(5, "第3章 次の一歩")
+    last_body = _p(6, "第三章の本文。" * 12)
+    blocks = [first, first_body, missed, missed_body, last, last_body]
+    offsets = [0]
+    for block in blocks[:-1]:
+        offsets.append(offsets[-1] + len(block.text))
+
+    publisher_toc = [
+        {"label": "第1章 はじめの一歩", "tocPositionId": offsets[0] + 100},
+        {"label": "第2章 OCRでは失われた正式な見出し", "tocPositionId": offsets[2] + 100},
+        {"label": "第3章 次の一歩", "tocPositionId": offsets[4] + 100},
+    ]
+
+    chapters = group_blocks_into_chapters(blocks, publisher_toc=publisher_toc)
+
+    assert [title for title, _ in chapters] == [
+        "第1章 はじめの一歩",
+        "第2章 OCRでは失われた正式な見出し",
+        "第3章 次の一歩",
+    ]
+    assert [chapter[1][0].id for chapter in chapters] == ["b1", "b3", "b5"]
+
+
+def test_position_matched_missing_source_heading_keeps_translated_heading():
+    source = [
+        _h(1, "第1章 はじめに"),
+        _p(2, "本文一" * 40),
+        _h(3, "OCR誤認識された日本語見出し"),
+        _p(4, "本文二" * 40),
+        _h(5, "第3章 おわり"),
+    ]
+    translated = [
+        block.model_copy(
+            update={
+                "text": {
+                    "第1章 はじめに": "Chương 1: Bắt đầu",
+                    "OCR誤認識された日本語見出し": "Chương 2: Tiêu đề đã dịch",
+                    "第3章 おわり": "Chương 3: Kết thúc",
+                }.get(block.text, block.text)
+            }
+        )
+        for block in source
+    ]
+    offsets = [0]
+    for block in source[:-1]:
+        offsets.append(offsets[-1] + len(block.text))
+    publisher_toc = [
+        {"label": "第1章 はじめに", "tocPositionId": offsets[0] + 50},
+        {"label": "第2章 別の見出し", "tocPositionId": offsets[2] + 50},
+        {"label": "第3章 おわり", "tocPositionId": offsets[4] + 50},
+    ]
+
+    chapters = group_blocks_into_chapters(
+        translated, publisher_toc=publisher_toc, source_blocks=source
+    )
+
+    assert [title for title, _ in chapters] == [
+        "Chương 1: Bắt đầu",
+        "Chương 2: Tiêu đề đã dịch",
+        "Chương 3: Kết thúc",
+    ]
+
+
+def test_publisher_offsets_can_align_remaining_entries_from_one_text_anchor():
+    blocks = [
+        _h(1, "第1章 はじめに"),
+        _p(2, "第一章の内容。" * 20),
+        _h(3, "OCRの誤認識"),
+        _p(4, "第二章の内容。" * 20),
+        _h(5, "判読できない見出し"),
+        _p(6, "第三章の内容。" * 20),
+    ]
+    offsets = [0]
+    for block in blocks[:-1]:
+        offsets.append(offsets[-1] + len(block.text))
+    end_position = offsets[-1] + len(blocks[-1].text)
+    publisher_toc = [
+        {"label": "第1章 はじめに", "tocPositionId": offsets[0] + 100},
+        {"label": "第2章 OCRで失われた章題", "tocPositionId": offsets[2] + 100},
+        {"label": "第3章 判読不能", "tocPositionId": offsets[4] + 100},
+        {"label": "終章", "tocPositionId": end_position + 100},
+    ]
+
+    chapters = group_blocks_into_chapters(blocks, publisher_toc=publisher_toc)
+
+    assert [title for title, _ in chapters] == [
+        "第1章 はじめに",
+        "第2章 OCRで失われた章題",
+        "第3章 判読不能",
+    ]
+
+
+def test_explicit_chapter_headings_split_even_when_nested_at_level_two():
+    blocks = [
+        _h(1, "はじめに", lvl=1),
+        _p(2, "Mở đầu và giới thiệu." * 10),
+        _h(3, "第1章 学習の準備", lvl=2),
+        _p(4, "Chương một." * 10),
+        _h(5, "第2章 学習の開始", lvl=2),
+        _p(6, "Chương hai." * 10),
+    ]
+
+    chapters = group_blocks_into_chapters(blocks)
+
+    assert [title for title, _ in chapters] == [
+        "はじめに",
+        "第1章 学習の準備",
+        "第2章 学習の開始",
+    ]
+
+
+def test_printed_toc_without_contents_heading_does_not_capture_body_boundaries():
+    blocks = [
+        _h(1, "第1章 はじめに", page="page_0001.png"),
+        _h(2, "第2章 学ぶ", page="page_0001.png"),
+        _h(3, "第3章 まとめ", page="page_0001.png"),
+        _h(4, "第1章 はじめに", page="page_0005.png"),
+        _p(5, "本文一" * 20),
+        _h(6, "第2章 学ぶ", page="page_0010.png"),
+        _p(7, "本文二" * 20),
+        _h(8, "第3章 まとめ", page="page_0015.png"),
+        _p(9, "本文三" * 20),
+    ]
+    publisher_toc = [
+        {"label": "第1章 はじめに"},
+        {"label": "第2章 学ぶ"},
+        {"label": "第3章 まとめ"},
+    ]
+
+    chapters = group_blocks_into_chapters(blocks, publisher_toc=publisher_toc)
+
+    assert [title for title, _ in chapters] == [
+        "Book",
+        "第1章 はじめに",
+        "第2章 学ぶ",
+        "第3章 まとめ",
+    ]
+    assert [chapter[1][0].id for chapter in chapters[1:]] == ["b4", "b6", "b8"]
 
 
 def test_document_fingerprint_includes_page_position():

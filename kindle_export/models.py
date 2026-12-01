@@ -75,6 +75,8 @@ class TranslatedDocument(BaseModel):
     book_id: str
     source_language: str = "ja"
     target_language: str = "vi"
+    translated_title: str = ""
+    source_book_title: str = ""
     provider: str = ""
     model: str = ""
     translation_id: str = ""

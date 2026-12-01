@@ -212,6 +212,7 @@ def _group_blocks_into_chapters(
     book_author: str = "",
     publisher_toc: list[dict] | None = None,
     source_blocks: list[DocumentBlock] | None = None,
+    preferred_frontmatter_title: str = "",
 ) -> list[tuple[str, list[DocumentBlock], bool]]:
     """Return (title, blocks, include_in_toc) tuples for EPUB XHTML generation."""
     logical_chapters = group_blocks_into_chapters(
@@ -223,6 +224,7 @@ def _group_blocks_into_chapters(
         book_author=book_author,
         publisher_toc=publisher_toc,
         source_blocks=source_blocks,
+        preferred_frontmatter_title=preferred_frontmatter_title,
     )
 
     # Split huge chapters into manageable XHTML files for Kindle E-Ink smoothness,
@@ -290,6 +292,7 @@ def build_epub_file(
             )
 
     toc_source_blocks: list[DocumentBlock] | None = None
+    translated_title = ""
     if mode == "translated":
         tr_path = translated_doc_override or workspace.translated_doc_path(target_lang)
         if not tr_path.exists():
@@ -299,6 +302,13 @@ def build_epub_file(
         tr_doc = TranslatedDocument.model_validate(
             json.loads(tr_path.read_text(encoding="utf-8"))
         )
+        translated_title = (
+            tr_doc.translated_title.strip()
+            if tr_doc.source_book_title.strip() == meta.title.strip()
+            else ""
+        )
+        if translated_title and not title_override:
+            book_title = translated_title
         source_fingerprint = tr_doc.source_fingerprint
         source_version_id = tr_doc.source_version_id
         if source_version_id:
@@ -421,6 +431,7 @@ def build_epub_file(
         source_blocks=(toc_source_blocks or toc_ctx["source_blocks"])
         if mode == "translated"
         else None,
+        preferred_frontmatter_title=translated_title,
     )
 
     chapter_items: list[epub.EpubHtml] = []

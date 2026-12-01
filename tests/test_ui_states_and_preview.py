@@ -107,6 +107,8 @@ def test_translated_autopilot_auto_builds_original_and_supports_live_preview(
             book_id=workspace.book_id,
             source_language="ja",
             target_language=target_lang,
+            translated_title="Thiên đường của loài ếch",
+            source_book_title=workspace.load_metadata().title,
             translation_id=translation_id,
             source_fingerprint=document_fingerprint(
                 MergedDocument.model_validate_json(
@@ -189,7 +191,80 @@ def test_translated_autopilot_auto_builds_original_and_supports_live_preview(
 
     prev_vi = client.get("/api/books/asin-b0873zp491/preview?mode=vi").json()
     assert prev_vi["active_mode"] == "vi"
+    assert prev_vi["title"] == "Thiên đường của loài ếch"
     assert prev_vi["chapters"][0]["title"] == "Chương 1"
+
+
+def test_existing_translation_can_add_title_without_rerunning_book_translation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import kindle_export.config as cfg
+    import kindle_export.server as srv
+
+    books_tmp = tmp_path / "books"
+    books_tmp.mkdir()
+    monkeypatch.setattr(cfg, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr(srv, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr("kindle_export.storage.BOOKS_DIR", books_tmp)
+
+    workspace = BookWorkspace(books_tmp / "book-title-only")
+    workspace.ensure_dirs()
+    meta = workspace.load_metadata()
+    meta.title = "「勉強が得意な子」をつくるお母さんの戦略"
+    workspace.save_metadata(meta)
+    old_translation = TranslatedDocument(
+        book_id=workspace.book_id,
+        source_language="ja",
+        target_language="vi",
+        provider="openai",
+        model="test-model",
+        translation_id="old-version",
+        blocks=[DocumentBlock(id="b1", type="paragraph", text="Nội dung đã dịch.")],
+    )
+    atomic_write_json(workspace.translated_doc_path("vi"), old_translation.model_dump())
+
+    calls = []
+
+    def _fake_translate_title(**kwargs):
+        calls.append(kwargs["book_title"])
+        return "Chiến lược của người mẹ tạo nên những đứa trẻ giỏi học"
+
+    def _fake_publish(ws, translated):
+        atomic_write_json(ws.translated_doc_path("vi"), translated.model_dump())
+        return "translated-title.epub"
+
+    monkeypatch.setattr(srv, "load_settings", lambda: object())
+    monkeypatch.setattr(srv, "build_ai_adapter", lambda *_: (object(), "openai"))
+    monkeypatch.setattr(srv, "translate_book_title", _fake_translate_title)
+    monkeypatch.setattr(srv, "_publish_translation_version", _fake_publish)
+
+    client = TestClient(srv.app)
+    started = client.post(
+        f"/api/books/{workspace.book_id}/translations/vi/translate-title"
+    )
+    assert started.status_code == 200
+    job_id = started.json()["job"]["job_id"]
+    for _ in range(100):
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] in ("completed", "failed", "stopped"):
+            break
+        time.sleep(0.02)
+    assert job["status"] == "completed", job
+    assert job["result"]["output_epub"] == "translated-title.epub"
+    saved = TranslatedDocument.model_validate_json(
+        workspace.translated_doc_path("vi").read_text(encoding="utf-8")
+    )
+    assert saved.translated_title == "Chiến lược của người mẹ tạo nên những đứa trẻ giỏi học"
+    assert saved.source_book_title == meta.title
+    assert saved.translation_id != "old-version"
+    assert calls == [meta.title]
+
+    second = client.post(
+        f"/api/books/{workspace.book_id}/translations/vi/translate-title"
+    )
+    assert second.status_code == 200
+    assert second.json()["already_translated"] is True
+    assert calls == [meta.title]
 
 
 def test_md5_ocr_cache_reuse_on_recapture(tmp_path: Path, monkeypatch) -> None:

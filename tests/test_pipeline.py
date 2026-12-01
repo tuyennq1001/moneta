@@ -201,6 +201,8 @@ def test_japanese_cross_page_merge_and_epub_validity(tmp_path: Path) -> None:
     translated = TranslatedDocument(
         book_id=ws.book_id,
         target_language="vi",
+        translated_title="Thiên đường của loài ếch",
+        source_book_title=meta.title,
         source_fingerprint=merged.content_fingerprint,
         blocks=translated_blocks,
     )
@@ -208,6 +210,15 @@ def test_japanese_cross_page_merge_and_epub_validity(tmp_path: Path) -> None:
     translated_epub = build_epub_file(ws, mode="translated", target_lang="vi")
     assert translated_epub.is_file()
     assert ws.status_summary()["editions"]["vi"]["ready"] is True
+    with zipfile.ZipFile(translated_epub, "r") as zf:
+        opf_name = next(name for name in zf.namelist() if name.endswith(".opf"))
+        opf_root = ET.fromstring(zf.read(opf_name))
+        dc_titles = [
+            element.text
+            for element in opf_root.iter()
+            if element.tag.rsplit("}", 1)[-1] == "title"
+        ]
+        assert "Thiên đường của loài ếch" in dc_titles
     translated.blocks[0].text = "Nội dung bản dịch đã thay đổi"
     atomic_write_json(ws.translated_doc_path("vi"), translated.model_dump())
     assert ws.status_summary()["editions"]["vi"]["ready"] is False
