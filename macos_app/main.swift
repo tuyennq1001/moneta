@@ -51,14 +51,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     private func resolveProjectDir() -> URL {
+        if let configuredPath = Bundle.main.object(
+            forInfoDictionaryKey: "MonetaProjectDirectory"
+        ) as? String {
+            let configuredDirectory = URL(fileURLWithPath: configuredPath, isDirectory: true)
+                .standardizedFileURL
+            if hasBackendRuntime(in: configuredDirectory) {
+                return configuredDirectory
+            }
+        }
+
         var candidate = Bundle.main.bundleURL.deletingLastPathComponent()
         for _ in 0..<8 {
-            if FileManager.default.fileExists(atPath: candidate.appendingPathComponent("cli.py").path) {
+            if hasBackendRuntime(in: candidate) {
                 return candidate
             }
             candidate.deleteLastPathComponent()
         }
         return Bundle.main.bundleURL.deletingLastPathComponent()
+    }
+
+    private func hasBackendRuntime(in directory: URL) -> Bool {
+        let fileManager = FileManager.default
+        let cliPath = directory.appendingPathComponent("cli.py").path
+        let pythonPath = directory.appendingPathComponent(".venv/bin/python").path
+        return fileManager.fileExists(atPath: cliPath)
+            && fileManager.isExecutableFile(atPath: pythonPath)
     }
 
     private func setupMainMenu() {

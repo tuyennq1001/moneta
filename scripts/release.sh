@@ -64,9 +64,12 @@ trap cleanup EXIT
 ./scripts/parity_gate.sh
 
 TEMP_DATA_DIR="$(mktemp -d)"
+SMOKE_APP_BUNDLE="$TEMP_DATA_DIR/Moneta.app"
+ditto "$APP_BUNDLE" "$SMOKE_APP_BUNDLE"
+codesign --verify --deep --strict "$SMOKE_APP_BUNDLE"
 SMOKE_PORT="$(.venv/bin/python -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 MONETA_DATA_DIR="$TEMP_DATA_DIR" MONETA_PORT="$SMOKE_PORT" \
-  "$APP_BUNDLE/Contents/MacOS/Moneta" >"$TEMP_DATA_DIR/smoke.log" 2>&1 &
+  "$SMOKE_APP_BUNDLE/Contents/MacOS/Moneta" >"$TEMP_DATA_DIR/smoke.log" 2>&1 &
 APP_PID=$!
 HEALTH_URL="http://127.0.0.1:$SMOKE_PORT/api/health"
 for _ in {1..40}; do
