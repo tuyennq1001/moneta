@@ -626,7 +626,7 @@ function renderDetailView() {
         ? `⚠️ Đã tới cuối nhưng thiếu chương: ${missing}`
         : "⚠️ Mục lục cho thấy sách đang thiếu chương";
       $("partialDescription").textContent =
-        "Không dùng EPUB này để dịch tiếp. Hãy lấy lại từ Trang bìa; EPUB đã lưu vẫn được giữ lại.";
+        "Có thể chọn EPUB này làm nguồn dịch nội dung hiện có. Hãy lấy lại từ Trang bìa nếu muốn bổ sung các chương còn thiếu.";
       $("resumeCaptureBtn").textContent = "↻ Lấy lại từ Trang bìa";
     } else if (b.capture_state === "unverified") {
       $("partialTitle").textContent = "⚠️ Chưa xác minh được sách đã bắt đầu từ Trang bìa";

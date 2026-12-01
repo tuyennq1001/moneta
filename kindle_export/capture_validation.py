@@ -15,6 +15,11 @@ _CHAPTER_LABEL_RE = re.compile(
     r"第[一二三四五六七八九十百]+章|序章)",
     re.IGNORECASE,
 )
+_STANDALONE_CHAPTER_RE = re.compile(
+    r"(?:第\s*[0-9０-９一二三四五六七八九十百]+\s*[章节部]|"
+    r"chapter\s+[0-9ivxlcdm]+|part\s+[0-9ivxlcdm]+)",
+    re.IGNORECASE,
+)
 _FILE_VALIDATION_CACHE: dict[tuple[Any, ...], dict[str, Any]] = {}
 _FILE_VALIDATION_CACHE_LOCK = threading.Lock()
 
@@ -83,13 +88,24 @@ def validate_capture_coverage(
     if not chapter_labels:
         return {"status": "unknown", "missing_sections": []}
 
-    headings = [
-        str(block.get("text") or "").strip()
-        for block in blocks
-        if isinstance(block, dict)
-        and block.get("type") == "heading"
-        and str(block.get("text") or "").strip()
-    ]
+    headings: list[str] = []
+    for idx, block in enumerate(blocks):
+        if not isinstance(block, dict) or block.get("type") != "heading":
+            continue
+        heading = str(block.get("text") or "").strip()
+        if not heading:
+            continue
+        headings.append(heading)
+        if not _STANDALONE_CHAPTER_RE.fullmatch(
+            unicodedata.normalize("NFKC", heading).strip()
+        ):
+            continue
+        if idx + 1 >= len(blocks) or not isinstance(blocks[idx + 1], dict):
+            continue
+        following = blocks[idx + 1]
+        following_text = str(following.get("text") or "").strip()
+        if following.get("type") == "paragraph" and 0 < len(following_text) <= 180:
+            headings.append(f"{heading} {following_text}")
     if not headings:
         return {"status": "unknown", "missing_sections": []}
 

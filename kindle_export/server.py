@@ -83,13 +83,41 @@ VI_LANG_LABELS = {
 }
 
 
-def _require_verified_autopilot_capture(ws: BookWorkspace) -> None:
+def _is_confirmed_incomplete_epub(
+    ws: BookWorkspace, source_info: dict[str, Any] | None
+) -> bool:
+    if not source_info or source_info.get("source_format") != "epub":
+        return False
+    filename = str(source_info.get("artifact_filename") or "")
+    if (
+        not filename
+        or Path(filename).name != filename
+        or not filename.lower().endswith(".epub")
+    ):
+        return False
+    epub_path = ws.exports_dir / filename
+    try:
+        manifest = json.loads(epub_path.with_suffix(".json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(manifest, dict)
+        and manifest.get("capture_warning_accepted") is True
+        and manifest.get("source_version_id") == source_info.get("source_version_id")
+    )
+
+
+def _require_verified_autopilot_capture(
+    ws: BookWorkspace, allow_confirmed_incomplete_epub: bool = False
+) -> None:
     if ws.load_metadata().source_type != "autopilot":
         return
     summary = ws.status_summary()
     if summary.get("capture_state") == "complete":
         return
     state = summary.get("capture_state")
+    if state == "incomplete" and allow_confirmed_incomplete_epub:
+        return
     if state == "incomplete":
         detail = "Mục lục cho thấy sách đang thiếu chương. Hãy lấy lại từ Trang bìa trước khi tạo EPUB hoặc dịch."
     elif state == "unverified":
@@ -382,21 +410,30 @@ def _start_translation_job(
     req: TranslationRequest,
     preview_only: bool = False,
 ) -> dict[str, Any]:
-    _require_verified_autopilot_capture(ws)
     if job_manager.get_active_for_book(ws.book_id):
         raise HTTPException(
             status_code=409,
             detail="Cuốn sách này đang có một tiến trình chạy nền. Hãy đợi xong hoặc bấm Dừng trước.",
         )
-    source_document = None
+    selected_source_info = None
+    allow_confirmed_incomplete_epub = False
     if req.source_version_id:
         source_versions = {
             str(version.get("source_version_id") or ""): version
             for version in ws.list_source_versions()
         }
-        source_info = source_versions.get(req.source_version_id)
-        if not source_info:
+        selected_source_info = source_versions.get(req.source_version_id)
+        if not selected_source_info:
             raise HTTPException(status_code=404, detail="Không tìm thấy phiên bản nguồn đã chọn.")
+        allow_confirmed_incomplete_epub = _is_confirmed_incomplete_epub(
+            ws, selected_source_info
+        )
+    _require_verified_autopilot_capture(
+        ws, allow_confirmed_incomplete_epub=allow_confirmed_incomplete_epub
+    )
+    source_document = None
+    if req.source_version_id:
+        source_info = selected_source_info
         if not source_info.get("is_complete"):
             raise HTTPException(
                 status_code=409,

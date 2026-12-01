@@ -21,6 +21,11 @@ _PURE_NUMBER_OR_SYMBOL_RE = re.compile(
 )
 _ROMAN_NUMERAL_RE = re.compile(r"^[IVXLCDMivxlcdm]{1,5}$")
 _LEADING_NUM_PREFIX_RE = re.compile(r"^(?:\d+[\.\):：\-]\s*|第\s*[\d一二三四五六七八九十百]+\s*[章節回部]\s*)")
+_STANDALONE_CHAPTER_RE = re.compile(
+    r"(?:第\s*[\d一二三四五六七八九十百〇零]+\s*[章節回部]|"
+    r"(?:chapter|part)\s+\d+)",
+    re.IGNORECASE,
+)
 
 _PRINTED_TOC_LABELS = {
     "contents",
@@ -188,7 +193,18 @@ def _match_pub_toc_entry(
         if toc_pages and blk.source_pages and all(p in toc_pages for p in blk.source_pages):
             continue
         src_txt = src_by_id[blk.id].text if blk.id in src_by_id else blk.text
-        for cand_txt in (src_txt, blk.text):
+        candidates = [src_txt, blk.text]
+        normalized_heading = unicodedata.normalize("NFKC", src_txt).strip()
+        if (
+            _STANDALONE_CHAPTER_RE.fullmatch(normalized_heading)
+            and idx + 1 < len(blocks)
+        ):
+            following = blocks[idx + 1]
+            source_following = src_by_id.get(following.id, following)
+            following_text = source_following.text.strip()
+            if following.type == "paragraph" and 0 < len(following_text) <= 180:
+                candidates.append(f"{src_txt} {following_text}")
+        for cand_txt in candidates:
             c_norm = _compact_norm(cand_txt)
             c_no_num = _compact_norm(_strip_chapter_num_prefix(cand_txt))
             if not c_norm:
@@ -211,6 +227,28 @@ def _match_pub_toc_entry(
                 ):
                     return idx
     return None
+
+
+def _publisher_entry_title(
+    blocks: list[DocumentBlock], matched_idx: int, src_by_id: dict[str, DocumentBlock]
+) -> str:
+    heading = blocks[matched_idx]
+    source_heading = src_by_id.get(heading.id, heading)
+    if not _STANDALONE_CHAPTER_RE.fullmatch(
+        unicodedata.normalize("NFKC", source_heading.text).strip()
+    ) or matched_idx + 1 >= len(blocks):
+        return heading.text.strip()
+
+    following = blocks[matched_idx + 1]
+    source_following = src_by_id.get(following.id, following)
+    following_text = source_following.text.strip()
+    if (
+        following.type != "paragraph"
+        or not following_text
+        or len(following_text) > 180
+    ):
+        return heading.text.strip()
+    return f"{heading.text.strip()} {following.text.strip()}"
 
 
 def _find_printed_toc_pages(
@@ -301,7 +339,7 @@ def _build_chapters_from_publisher_toc(
             continue
 
         start_idx = matched_idx
-        ch_title = blocks[matched_idx].text.strip() or label
+        ch_title = _publisher_entry_title(blocks, matched_idx, src_by_id) or label
         # Include immediately preceding standalone chapter number heading (e.g., "1" before "Where the $100 Million Came From")
         if matched_idx > search_start and blocks[matched_idx - 1].type == "heading":
             prev_txt = blocks[matched_idx - 1].text.strip()
