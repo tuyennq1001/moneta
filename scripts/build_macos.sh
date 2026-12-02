@@ -15,12 +15,14 @@ case "$CONFIGURATION" in
     APP_BUNDLE="$ROOT_DIR/build/dev/Moneta Dev.app"
     BUNDLE_ID="com.moneta.app.dev"
     DISPLAY_NAME="Moneta Dev"
+    DATA_DIR="$ROOT_DIR/data-dev"
     SWIFT_FLAGS=(-D DEBUG -Onone)
     ;;
   release)
     APP_BUNDLE="$ROOT_DIR/Moneta.app"
     BUNDLE_ID="com.moneta.app"
     DISPLAY_NAME="Moneta"
+    DATA_DIR="${MONETA_DATA_DIR:-$ROOT_DIR/data}"
     SWIFT_FLAGS=(-O)
     ;;
   *)
@@ -28,6 +30,10 @@ case "$CONFIGURATION" in
     exit 2
     ;;
 esac
+
+if [[ "$DATA_DIR" != /* ]]; then
+  DATA_DIR="$ROOT_DIR/$DATA_DIR"
+fi
 
 CONTENTS="$APP_BUNDLE/Contents"
 rm -rf "$APP_BUNDLE"
@@ -40,6 +46,7 @@ cp "$ROOT_DIR/macos_app/Info.plist" "$CONTENTS/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleName $DISPLAY_NAME" "$CONTENTS/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $DISPLAY_NAME" "$CONTENTS/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :MonetaProjectDirectory string $ROOT_DIR" "$CONTENTS/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :MonetaDataDirectory string $DATA_DIR" "$CONTENTS/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$CONTENTS/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$CONTENTS/Info.plist"
 if [[ -f "$ROOT_DIR/macos_app/AppIcon.icns" ]]; then

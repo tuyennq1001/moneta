@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark light" />
   <title>Moneta</title>
-  <link rel="stylesheet" href="/styles.css?v=ui-dark-light" />
+  <link rel="stylesheet" href="/styles.css?v=1.0.13-settings-ui" />
 </head>
 <body>
   <div class="app-shell">
@@ -96,6 +96,7 @@
           </div>
 
           <div class="url-row">
+            <label class="sr-only" for="autoKindleInput">Link sách Kindle hoặc mã ASIN</label>
             <input id="autoKindleInput" type="text" placeholder="Dán link sách Kindle hoặc mã ASIN (VD: https://read.amazon.co.jp/?asin=B0873ZP491)" />
             <button id="toggleShelfBtn" type="button" class="btn btn-secondary">📚 Tủ sách</button>
           </div>
@@ -270,7 +271,9 @@
           </div>
 
           <div id="detailMetaEdit" class="detail-meta-edit" style="display:none;">
+            <label class="sr-only" for="editBookTitle">Tên sách</label>
             <input id="editBookTitle" type="text" placeholder="Tên sách" />
+            <label class="sr-only" for="editBookAuthor">Tác giả</label>
             <input id="editBookAuthor" type="text" placeholder="Tác giả" />
             <select id="editBookDirection">
               <option value="left">⬅️ Trái (Nhật dọc)</option>
@@ -491,9 +494,9 @@
   <div id="newBookModal" class="modal-backdrop" style="display:none;">
     <div class="modal">
       <h3>Tạo dự án sách thủ công</h3>
-      <label>Tên sách</label>
+      <label for="newBookTitle">Tên sách</label>
       <input id="newBookTitle" type="text" placeholder="Ví dụ: カエルの楽園" />
-      <label>Tác giả</label>
+      <label for="newBookAuthor">Tác giả</label>
       <input id="newBookAuthor" type="text" placeholder="Ví dụ: 百田尚樹" />
       <label>Chiều lật trang</label>
       <select id="newBookDirection">
@@ -508,103 +511,138 @@
   </div>
 
   <!-- Settings Modal -->
-  <div id="settingsModal" class="modal-backdrop" style="display:none;">
-    <div class="modal modal-wide">
-      <h3>⚙️ Cài đặt Tài khoản &amp; Công cụ AI</h3>
+  <div id="settingsModal" class="modal-backdrop settings-backdrop" aria-hidden="true" style="display:none;">
+    <section class="modal modal-wide settings-modal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle" aria-describedby="settingsModalDescription" tabindex="-1">
+      <header class="settings-modal-header">
+        <div>
+          <h3 id="settingsModalTitle">Tài khoản &amp; Công cụ AI</h3>
+          <p id="settingsModalDescription">Quản lý nhà cung cấp, tài khoản và cách Moneta xử lý bản dịch.</p>
+        </div>
+      </header>
 
-      <div class="form-grid-2">
-        <div>
-          <label>Công cụ AI mặc định</label>
-          <select id="setProvider">
-            <option value="gemini_sub">✨ Gemini Subscribe (Không cần API Key)</option>
-            <option value="chatgpt_sub">💬 ChatGPT Subscribe (Codex Sign-in)</option>
-            <option value="openai">🔑 OpenAI API Key</option>
-            <option value="gemini">🔑 Google Gemini API Key</option>
-          </select>
-        </div>
-        <div>
-          <label>Tốc độ xử lý song song (API Key)</label>
-          <input id="setOcrWorkers" type="number" min="1" max="16" value="6" />
-        </div>
+      <div class="settings-modal-body">
+        <section class="settings-section" aria-labelledby="settingsGeneralTitle">
+          <div class="settings-section-heading">
+            <h4 id="settingsGeneralTitle">Thiết lập chung</h4>
+            <p>Chọn công cụ mặc định và giới hạn xử lý song song khi dùng API Key.</p>
+          </div>
+          <div class="settings-form-grid">
+            <div class="settings-field">
+              <label for="setProvider">Công cụ AI mặc định</label>
+              <select id="setProvider">
+                <option value="gemini_sub">✨ Gemini Subscribe (Không cần API Key)</option>
+                <option value="chatgpt_sub">💬 ChatGPT Subscribe (Codex Sign-in)</option>
+                <option value="openai">🔑 OpenAI API Key</option>
+                <option value="gemini">🔑 Google Gemini API Key</option>
+              </select>
+            </div>
+            <div class="settings-field settings-worker-field">
+              <label for="setOcrWorkers">Tốc độ xử lý song song <span>(API Key)</span></label>
+              <input id="setOcrWorkers" type="number" min="1" max="16" value="6" />
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-section" aria-labelledby="settingsAmazonTitle">
+          <div class="settings-section-heading">
+            <h4 id="settingsAmazonTitle">Tài khoản Amazon Kindle</h4>
+            <p>Đăng nhập để Moneta truy cập sách trong thư viện Kindle của bạn.</p>
+          </div>
+          <div class="settings-account-row">
+            <span id="setAmazonStatus" class="settings-status" role="status" aria-live="polite"></span>
+            <div class="settings-account-actions">
+              <button id="setLoginAmazonJpBtn" type="button" class="btn btn-secondary btn-sm">🇯🇵 Đăng nhập Amazon JP</button>
+              <button id="setLoginAmazonComBtn" type="button" class="btn btn-secondary btn-sm">🇺🇸 Đăng nhập Amazon.com</button>
+              <button id="setStopAmazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden>Dừng đăng nhập</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-section" aria-labelledby="settingsSubscribeTitle">
+          <div class="settings-section-heading">
+            <h4 id="settingsSubscribeTitle">Gói Subscribe</h4>
+            <p>Không cần API Key. Có thể chọn model riêng cho từng dịch vụ.</p>
+          </div>
+          <div class="settings-provider-grid">
+            <section class="settings-provider-card" aria-labelledby="settingsGeminiTitle">
+              <div class="settings-provider-heading">
+                <h5 id="settingsGeminiTitle">Gemini Subscribe</h5>
+                <span class="settings-provider-caption">Google Gemini</span>
+              </div>
+              <label for="setGeminiSubModel">Model</label>
+              <select id="setGeminiSubModel"></select>
+              <div class="settings-provider-status">
+                <span id="setGeminiSubStatus" class="muted-text" role="status" aria-live="polite"></span>
+                <span id="setGeminiModelStatus" class="muted-text" role="status" aria-live="polite"></span>
+              </div>
+              <div class="settings-provider-actions">
+                <button id="refreshGeminiModelsBtn" type="button" class="btn btn-secondary btn-sm">Tải model</button>
+                <button id="loginGeminiSubBtn" type="button" class="btn btn-secondary btn-sm">Mở Gemini App</button>
+              </div>
+            </section>
+            <section class="settings-provider-card" aria-labelledby="settingsChatgptTitle">
+              <div class="settings-provider-heading">
+                <h5 id="settingsChatgptTitle">ChatGPT Subscribe</h5>
+                <span class="settings-provider-caption">Để trống để dùng model mặc định</span>
+              </div>
+              <label for="setChatgptSubModel">Model</label>
+              <select id="setChatgptSubModel"></select>
+              <div class="settings-provider-status">
+                <span id="setChatgptSubStatus" class="muted-text" role="status" aria-live="polite"></span>
+                <span id="setChatgptModelStatus" class="muted-text" role="status" aria-live="polite"></span>
+              </div>
+              <div class="settings-provider-actions">
+                <button id="refreshChatgptModelsBtn" type="button" class="btn btn-secondary btn-sm">Tải model</button>
+                <button id="loginChatgptSubBtn" type="button" class="btn btn-secondary btn-sm">Đăng nhập ChatGPT</button>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <section class="settings-section settings-api-section" aria-labelledby="settingsApiTitle">
+          <details>
+            <summary class="advanced-summary" id="settingsApiTitle">Cấu hình API Key <span>(tùy chọn nếu không dùng gói Subscribe)</span></summary>
+            <div class="settings-api-fields">
+              <div class="settings-field settings-field-full">
+                <label for="setOpenaiKey">OPENAI_API_KEY</label>
+                <input id="setOpenaiKey" type="password" placeholder="sk-..." autocomplete="off" />
+              </div>
+              <div class="settings-field">
+                <label for="setOpenaiOcrModel">OpenAI Model đọc sách</label>
+                <input id="setOpenaiOcrModel" type="text" value="gpt-6-luna" />
+              </div>
+              <div class="settings-field">
+                <label for="setOpenaiTranslateModel">OpenAI Model dịch</label>
+                <input id="setOpenaiTranslateModel" type="text" value="gpt-6-luna" />
+              </div>
+              <div class="settings-field settings-field-full">
+                <label for="setOpenaiBaseUrl">OPENAI_BASE_URL <span>(tùy chọn)</span></label>
+                <input id="setOpenaiBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
+              </div>
+              <div class="settings-field settings-field-full">
+                <label for="setGeminiKey">GEMINI_API_KEY</label>
+                <input id="setGeminiKey" type="password" placeholder="AIza..." autocomplete="off" />
+              </div>
+              <div class="settings-field">
+                <label for="setGeminiOcrModel">Gemini Model đọc sách</label>
+                <input id="setGeminiOcrModel" type="text" value="gemini-3-flash-preview" />
+              </div>
+              <div class="settings-field">
+                <label for="setGeminiTranslateModel">Gemini Model dịch</label>
+                <input id="setGeminiTranslateModel" type="text" value="gemini-3-flash-preview" />
+              </div>
+            </div>
+          </details>
+        </section>
       </div>
 
-      <hr class="divider" />
-      <h4>Tài khoản Amazon Kindle</h4>
-      <div class="inline-controls" style="margin-top:0;">
-        <span id="setAmazonStatus" class="muted-text" role="status"></span>
-        <div class="banner-actions">
-          <button id="setLoginAmazonJpBtn" type="button" class="btn btn-secondary btn-sm">🇯🇵 Đăng nhập Amazon JP</button>
-          <button id="setLoginAmazonComBtn" type="button" class="btn btn-secondary btn-sm">🇺🇸 Đăng nhập Amazon.com</button>
-          <button id="setStopAmazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden>Dừng đăng nhập</button>
-        </div>
-      </div>
-
-      <hr class="divider" />
-      <h4>Gói Subscribe (Không cần API Key)</h4>
-      <div class="form-grid-2">
-        <div>
-          <label>Model Gemini Subscribe</label>
-          <select id="setGeminiSubModel"></select>
-          <div class="sub-login-row">
-            <span id="setGeminiSubStatus" class="muted-text"></span>
-            <span id="setGeminiModelStatus" class="muted-text"></span>
-            <button id="refreshGeminiModelsBtn" type="button" class="btn btn-secondary btn-sm">Tải model</button>
-            <button id="loginGeminiSubBtn" type="button" class="btn btn-secondary btn-sm">Mở Gemini App</button>
-          </div>
-        </div>
-        <div>
-          <label>Model ChatGPT Subscribe (để trống = mặc định)</label>
-          <select id="setChatgptSubModel"></select>
-          <div class="sub-login-row">
-            <span id="setChatgptSubStatus" class="muted-text"></span>
-            <span id="setChatgptModelStatus" class="muted-text"></span>
-            <button id="refreshChatgptModelsBtn" type="button" class="btn btn-secondary btn-sm">Tải model</button>
-            <button id="loginChatgptSubBtn" type="button" class="btn btn-secondary btn-sm">Đăng nhập ChatGPT</button>
-          </div>
-        </div>
-      </div>
-
-      <hr class="divider" />
-      <details>
-        <summary class="advanced-summary">Cấu hình API Key (tùy chọn nếu không dùng gói Subscribe)</summary>
-        <div style="margin-top:10px;display:flex;flex-direction:column;gap:8px;">
-          <label>OPENAI_API_KEY</label>
-          <input id="setOpenaiKey" type="password" placeholder="sk-..." autocomplete="off" />
-          <div class="form-grid-2">
-            <div>
-              <label>OpenAI Model đọc sách</label>
-              <input id="setOpenaiOcrModel" type="text" value="gpt-6-luna" />
-            </div>
-            <div>
-              <label>OpenAI Model dịch</label>
-              <input id="setOpenaiTranslateModel" type="text" value="gpt-6-luna" />
-            </div>
-          </div>
-          <label>OPENAI_BASE_URL (tùy chọn)</label>
-          <input id="setOpenaiBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
-
-          <label>GEMINI_API_KEY</label>
-          <input id="setGeminiKey" type="password" placeholder="AIza..." autocomplete="off" />
-          <div class="form-grid-2">
-            <div>
-              <label>Gemini Model đọc sách</label>
-              <input id="setGeminiOcrModel" type="text" value="gemini-3-flash-preview" />
-            </div>
-            <div>
-              <label>Gemini Model dịch</label>
-              <input id="setGeminiTranslateModel" type="text" value="gemini-3-flash-preview" />
-            </div>
-          </div>
-        </div>
-      </details>
-
-      <div class="modal-actions">
+      <footer class="settings-modal-footer">
         <button id="cancelSettingsBtn" type="button" class="btn btn-secondary">Đóng</button>
         <button id="saveSettingsBtn" type="button" class="btn btn-primary">Lưu cài đặt</button>
-      </div>
-    </div>
+      </footer>
+    </section>
   </div>
 
-  <script src="/app.js?v=source-select-focus"></script>
+  <script src="/app.js?v=1.0.13-settings-ui"></script>
 </body>
 </html>

@@ -283,7 +283,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         lastBackendStartAttempt = Date()
         ownsBackendProcess = true
         let projectDir = resolveProjectDir()
-        let configuredDataDir = ProcessInfo.processInfo.environment["MONETA_DATA_DIR"]
+        let environmentDataDir = appEnvironment == "prod"
+            ? ProcessInfo.processInfo.environment["MONETA_DATA_DIR"]
+            : nil
+        let bundledDataDir = Bundle.main.object(forInfoDictionaryKey: "MonetaDataDirectory") as? String
+        let configuredDataDir = environmentDataDir ?? bundledDataDir
         let dataDir = configuredDataDir.map { URL(fileURLWithPath: $0).standardizedFileURL }
             ?? projectDir.appendingPathComponent(appEnvironment == "dev" ? "data-dev" : "data")
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)

@@ -4,6 +4,7 @@ let currentBookId = null;
 let currentBookDetail = null;
 const sourceVersionSelections = new Map();
 let settingsData = null;
+let settingsModalOpener = null;
 let amazonStatus = null;
 let amazonStatusRevision = 0;
 let amazonLoginPending = false;
@@ -1049,13 +1050,21 @@ function renderEditionsMatrix(b, isRunning) {
   });
   editionsMatrix.querySelectorAll("[data-source-version]").forEach((select) => {
     select.addEventListener("change", () => {
-      sourceVersionSelections.set(`${b.book_id}:${select.dataset.sourceVersion}`, select.value);
-      if (translationPanelState?.targetLang === select.dataset.sourceVersion) {
+      const targetLang = select.dataset.sourceVersion;
+      const scrollLeft = editionsMatrix.scrollLeft;
+      sourceVersionSelections.set(`${b.book_id}:${targetLang}`, select.value);
+      if (translationPanelState?.targetLang === targetLang) {
         translationPanelState.sourceVersionId = select.value;
         invalidateTranslationPreview();
         translationPanelState.status = "Đã đổi nguồn. Hãy tạo lại bản dịch thử trước khi dịch cả sách.";
       }
       renderEditionsMatrix(b, isRunning);
+      requestAnimationFrame(() => {
+        const updatedSelect = [...editionsMatrix.querySelectorAll("[data-source-version]")]
+          .find((item) => item.dataset.sourceVersion === targetLang);
+        updatedSelect?.focus({ preventScroll: true });
+        editionsMatrix.scrollLeft = scrollLeft;
+      });
     });
   });
 
@@ -2228,6 +2237,36 @@ window.addEventListener("resize", () => {
 });
 
 document.addEventListener("keydown", (e) => {
+  const settingsModal = $("settingsModal");
+  if (settingsModal.style.display !== "none") {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSettingsModal();
+      return;
+    }
+    if (e.key === "Tab") {
+      const dialog = settingsModal.querySelector("[role='dialog']");
+      const focusable = [...dialog.querySelectorAll(
+        "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex='-1'])"
+      )].filter((element) => !element.hidden && element.getClientRects().length > 0);
+      if (!focusable.length) {
+        e.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+    return;
+  }
   if (e.key === "Escape" && $("readerCoverDialog").style.display !== "none") {
     closeReaderCoverDialog();
     return;
@@ -2750,7 +2789,19 @@ async function submitBookTranslation() {
 }
 
 // Settings & Quick Status Chips
-async function openSettingsModal() {
+function closeSettingsModal() {
+  const modal = $("settingsModal");
+  if (modal.style.display === "none") return;
+  modal.style.display = "none";
+  modal.setAttribute("aria-hidden", "true");
+  const opener = settingsModalOpener;
+  settingsModalOpener = null;
+  if (opener?.isConnected) opener.focus();
+}
+
+async function openSettingsModal(event) {
+  const modal = $("settingsModal");
+  settingsModalOpener = event?.currentTarget || document.activeElement;
   await loadSettings();
   await loadAmazonStatus();
   $("setProvider").value = settingsData.provider || "gemini_sub";
@@ -2768,7 +2819,9 @@ async function openSettingsModal() {
   $("setGeminiKey").value = settingsData.gemini_api_key || "";
   $("setGeminiOcrModel").value = settingsData.gemini_ocr_model || "gemini-3-flash-preview";
   $("setGeminiTranslateModel").value = settingsData.gemini_translate_model || "gemini-3-flash-preview";
-  $("settingsModal").style.display = "flex";
+  modal.style.display = "flex";
+  modal.setAttribute("aria-hidden", "false");
+  $("setProvider").focus({ preventScroll: true });
   await Promise.allSettled([
     loadSubscriptionModelOptions(
       "gemini_sub",
@@ -2794,7 +2847,7 @@ $("quickAmazonBtn").addEventListener("click", () => {
   if (currentView !== "new") switchView("new");
   $("shelfPanel").style.display = "flex";
 });
-$("cancelSettingsBtn").addEventListener("click", () => ($("settingsModal").style.display = "none"));
+$("cancelSettingsBtn").addEventListener("click", closeSettingsModal);
 $("refreshGeminiModelsBtn").addEventListener("click", async () => {
   await loadSubscriptionModelOptions(
     "gemini_sub",
@@ -2850,7 +2903,7 @@ $("saveSettingsBtn").addEventListener("click", async () => {
         gemini_translate_model: $("setGeminiTranslateModel").value.trim() || "gemini-3-flash-preview"
       })
     });
-    $("settingsModal").style.display = "none";
+    closeSettingsModal();
     await loadSettings();
   } catch (err) {
     alert(err.message);
