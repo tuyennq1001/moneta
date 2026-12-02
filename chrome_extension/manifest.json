@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Moneta Kindle Bridge",
-  "version": "1.0.11",
+  "version": "1.0.13",
   "description": "Chụp trang Kindle Cloud Reader và gửi về giao diện Moneta trên máy tính.",
   "permissions": [
     "debugger",
