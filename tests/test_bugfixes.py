@@ -682,12 +682,14 @@ def test_settings_save_keeps_modal_open_and_css_controls_aligned():
     assert "white-space: nowrap; flex-shrink: 0; height: 36px;" in css
     assert "height: 36px;\n  min-height: 36px;" in css
 
-    save_start = app_js.index('$("saveSettingsBtn").addEventListener("click"')
-    save_end = app_js.index("// --- Reader", save_start) if "// --- Reader" in app_js[save_start:] else len(app_js)
+    save_start = app_js.index("async function persistSettingsModal()")
+    save_end = app_js.index("// Background Poll", save_start)
     save_block = app_js[save_start:save_end]
     assert "closeSettingsModal()" not in save_block
-    assert 'setSettingsSaveStatus("✅ Đã lưu cài đặt")' in save_block
+    assert 'setSettingsSaveStatus("✅ Đã tự động lưu", "saved")' in save_block
     assert "syncDraftDefaultStyleSelect();" in save_block
+    assert 'id="saveSettingsBtn"' not in html
+    assert 'id="cancelSettingsBtn"' not in html
 
 
 def test_sparse_credit_page_does_not_merge_into_next_chapter(tmp_path):
@@ -775,5 +777,40 @@ def test_translation_advanced_ui_spacing_and_focus_rings():
     assert ".translation-advanced-options { display: grid; gap: 14px; margin-top: 12px; }" in css
     assert ".translation-panel-fields > .translation-advanced-check { margin-top: calc(1.35em + 8px); min-height: 36px; line-height: 1.35; }" in css
     assert "textarea:focus-visible" in css
+
+
+def test_modals_dismiss_on_backdrop_esc_header_and_fit_viewport():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    static_dir = root / "kindle_export" / "static"
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    css = (static_dir / "styles.css").read_text(encoding="utf-8")
+    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+
+    # Single header close button on settings modal, single close button on reader cover & new book modals
+    assert 'id="closeSettingsHeaderBtn"' in html
+    assert 'id="cancelNewBookBtn"' in html
+    assert 'id="readerCoverCloseBtn"' in html
+    assert '$("closeSettingsHeaderBtn")?.addEventListener("click", closeSettingsModal);' in app_js
+    assert '$("cancelNewBookBtn").addEventListener("click", closeNewBookModal);' in app_js
+
+    # Settings auto-save schedules/persists changes directly without requiring a Save button
+    assert "scheduleSettingsAutoSave(450);" in app_js
+    assert "scheduleSettingsAutoSave(0);" in app_js
+
+    # Every modal backdrop closes on outside click (and Escape)
+    assert 'bindModalBackdropClose($("settingsModal"), closeSettingsModal);' in app_js
+    assert 'bindModalBackdropClose($("newBookModal"), closeNewBookModal);' in app_js
+    assert 'bindModalBackdropClose($("readerCoverDialog"), closeReaderCoverDialog);' in app_js
+    assert 'e.key === "Escape" && $("newBookModal")?.style.display !== "none"' in app_js
+    assert "closeNewBookModal();" in app_js
+
+    # Settings modal uses flex-column sizing inside viewport so header and footer never overflow off-screen
+    assert "max-height: calc(100vh - 32px);" in css
+    assert "max-height: calc(100dvh - 32px);" in css
+    assert ".settings-modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto;" in css
+    assert ".settings-modal-footer {\n  flex: 0 0 auto;" in css
+
 
 
