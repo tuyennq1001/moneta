@@ -611,3 +611,199 @@ def test_background_ocr_streamer_processes_during_capture(tmp_path: Path, monkey
     merged = run_ocr_pipeline(ws, AppSettings())
     assert merged.total_pages == 2
     assert len(ocr_calls) == 2
+
+
+def test_ui_language_chips_and_floating_job_status_bar() -> None:
+    import subprocess
+
+    html = Path("kindle_export/static/index.html").read_text(encoding="utf-8")
+    assert 'id="floatingJobBar"' in html
+    assert 'id="sidebarJobStatus"' not in html
+
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync("kindle_export/static/app.js", "utf8");
+
+function sliceBetween(startMarker, endMarker) {
+  const s = src.indexOf(startMarker);
+  const e = src.indexOf(endMarker, s);
+  if (s < 0 || e < 0) throw new Error("Missing marker: " + startMarker + " .. " + endMarker);
+  return src.slice(s, e);
+}
+
+const langConstants = sliceBetween("const LANG_META =", "const SOURCE_VERSION_DATE_FORMATTER");
+const langHelpers = sliceBetween("function getLocalBookByAsin(", "function getFilteredShelfBooks(");
+const sidebarHelpers = sliceBetween("function renderSidebar()", "async function selectBook(");
+const floatingHelpers = sliceBetween("let activeFloatingJobBookId = null;", "function renderJobBanner(");
+
+const elements = {};
+for (const id of [
+  "bookList", "navNewBookBtn", "floatingJobBar", "floatingJobTitle",
+  "floatingJobJumpBtn", "floatingJobMessage", "floatingJobMoreBadge",
+  "floatingJobCounter", "floatingJobProgressBar", "floatingJobStopBtn"
+]) {
+  elements[id] = {
+    hidden: false,
+    disabled: false,
+    textContent: "",
+    title: "",
+    className: "",
+    innerHTML: "",
+    style: {},
+    classList: {
+      set: new Set(),
+      add(c) { this.set.add(c); },
+      remove(c) { this.set.delete(c); },
+      toggle(c, v) { if (v) this.set.add(c); else this.set.delete(c); }
+    },
+    querySelectorAll: () => []
+  };
+}
+
+const bodyClasses = new Set();
+const ctx = {
+  $: (id) => elements[id],
+  document: {
+    body: {
+      classList: {
+        add(c) { bodyClasses.add(c); },
+        remove(c) { bodyClasses.delete(c); }
+      }
+    }
+  },
+  escapeHtml: (s) => String(s || ""),
+  books: [],
+  amazonStatus: { library: { books: [] }, library_job: null },
+  batchQueueState: null,
+  currentView: "detail",
+  currentBookId: "book-ja",
+  currentBookDetail: null
+};
+
+vm.runInNewContext(
+  [
+    langConstants,
+    langHelpers,
+    sidebarHelpers,
+    floatingHelpers,
+    "this._infer = inferBookSourceLang;",
+    "this._chips = renderBookLanguageChipsHtml;",
+    "this._shelfStatus = getShelfBookStatus;",
+    "this._renderSidebar = renderSidebar;",
+    "this._renderFloating = renderFloatingJobBar;"
+  ].join("\\n"),
+  ctx
+);
+
+// 1. Inferred language for undownloaded shelf books
+if (ctx._infer({ title: "Gakumon no susume (Japanese Edition)", author: "Yukichi Fukuzawa" }) !== "ja") {
+  throw new Error("Expected Japanese Edition title to infer ja");
+}
+if (ctx._infer({ title: "Outbound Sales, No Fluff", author: "Rex Biberston" }) !== "en") {
+  throw new Error("Expected English title to infer en");
+}
+
+// 2. Sidebar renders JA VI EN chips (distinct original vs translated vs running) instead of N tệp EPUB
+ctx.books = [
+  {
+    book_id: "book-ja",
+    title: "また、同じ夢を見ていた",
+    page_count: 190,
+    capture_state: "complete",
+    source_lang: "ja",
+    editions: {
+      original: { ready: true },
+      vi: { ready: false },
+      en: { ready: false },
+      ja: { ready: false }
+    },
+    exports: [{ filename: "a.epub" }, { filename: "b.epub" }, { filename: "c.epub" }],
+    latest_job: {
+      job_id: "j1",
+      book_id: "book-ja",
+      job_type: "translation",
+      status: "running",
+      phase: "translating",
+      message: "Đã dịch 1/164 cụm đoạn sang Tiếng Việt",
+      done: 1,
+      total: 164,
+      request: { target_lang: "vi" }
+    }
+  },
+  {
+    book_id: "book-en",
+    title: "Outbound Sales",
+    page_count: 59,
+    capture_state: "complete",
+    source_lang: "en",
+    editions: {
+      original: { ready: true },
+      vi: { ready: true },
+      en: { ready: false },
+      ja: { ready: false }
+    },
+    exports: [{ filename: "orig.epub" }, { filename: "vi.epub" }],
+    latest_job: null
+  }
+];
+
+ctx._renderSidebar();
+const sidebarHtml = elements.bookList.innerHTML;
+if (sidebarHtml.includes("tệp EPUB")) {
+  throw new Error("Sidebar should not display 'tệp EPUB'");
+}
+if (!sidebarHtml.includes("lang-chip is-original") || !sidebarHtml.includes("lang-chip is-running") || !sidebarHtml.includes("lang-chip is-translated")) {
+  throw new Error("Sidebar missing expected language chip states: " + sidebarHtml);
+}
+
+// 3. Undownloaded shelf book gets inferred original pill + Chưa tải
+const undownloaded = { asin: "B086YT8NR6", title: "ナミヤ雑貨店の奇蹟 (Japanese Edition)", author: "東野圭吾" };
+const shelfChips = ctx._chips(null, { libBook: undownloaded });
+if (!shelfChips.includes("lang-chip is-inferred")) {
+  throw new Error("Undownloaded shelf book should mark inferred JA chip: " + shelfChips);
+}
+const shelfSt = ctx._shelfStatus(undownloaded);
+if (!shelfSt.badges.some((b) => b.text === "Chưa tải")) {
+  throw new Error("Undownloaded shelf book should keep 'Chưa tải' badge");
+}
+
+// 4. Floating job bar shows progress globally even when on Home view,
+// and never lets a stale currentBookDetail overwrite fresher /api/books data
+ctx.currentView = "new";
+ctx.currentBookId = null;
+ctx.currentBookDetail = {
+  book_id: "book-ja",
+  title: "また、同じ夢を見ていた",
+  latest_job: {
+    job_id: "j1",
+    book_id: "book-ja",
+    status: "running",
+    message: "Đang lập bảng thuật ngữ (80 tên/thuật ngữ)...",
+    done: 0,
+    total: 0,
+    updated_at: "2026-12-03T12:00:00Z"
+  }
+};
+ctx._renderFloating();
+if (elements.floatingJobBar.hidden !== false || !bodyClasses.has("has-floating-job")) {
+  throw new Error("Floating job bar should be visible when a job is running");
+}
+if (elements.floatingJobCounter.textContent !== "1/164 (1%)") {
+  throw new Error("Unexpected floating counter: " + elements.floatingJobCounter.textContent);
+}
+if (!elements.floatingJobMessage.textContent.includes("1/164")) {
+  throw new Error("Unexpected floating message: " + elements.floatingJobMessage.textContent);
+}
+
+// 5. Floating job bar hides when no jobs are running
+ctx.books[0].latest_job.status = "completed";
+ctx.currentBookDetail = null;
+ctx._renderFloating();
+if (elements.floatingJobBar.hidden !== true || bodyClasses.has("has-floating-job")) {
+  throw new Error("Floating job bar should hide when no job is running");
+}
+"""
+    res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr or res.stdout
+

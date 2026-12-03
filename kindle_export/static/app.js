@@ -38,6 +38,9 @@ const LANG_META = {
   en: { icon: "🇬🇧", label: "Tiếng Anh" },
   ja: { icon: "🇯🇵", label: "Tiếng Nhật" }
 };
+const DISPLAY_LANG_CODES = ["ja", "vi", "en"];
+const JAPANESE_SCRIPT_RE = /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/;
+const VIETNAMESE_DIACRITICS_RE = /[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/i;
 const SOURCE_VERSION_DATE_FORMATTER = new Intl.DateTimeFormat("vi-VN", {
   day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"
 });
@@ -157,9 +160,13 @@ function switchView(view) {
   $("viewReader").style.display = view === "reader" ? "flex" : "none";
   if (view === "new") {
     currentBookId = null;
+    currentBookDetail = null;
     translationPanelState = null;
     renderSidebar();
     updateMissingAiBanner();
+    if (typeof renderFloatingJobBar === "function") {
+      renderFloatingJobBar();
+    }
   }
 }
 
@@ -553,6 +560,7 @@ async function loadAmazonStatus() {
     renderBrowserSessionBanner();
     syncSpeedProfileUI();
     updateMissingAiBanner();
+    renderFloatingJobBar();
   } catch (_) {}
 }
 
@@ -610,6 +618,154 @@ function getLocalBookByAsin(asin) {
   return books.find((b) => String(b.asin || "").trim().toUpperCase() === norm) || null;
 }
 
+function getShelfBookByAsin(asin) {
+  const norm = String(asin || "").trim().toUpperCase();
+  if (!norm) return null;
+  const libBooks = amazonStatus?.library?.books || [];
+  return libBooks.find((b) => String(b.asin || "").trim().toUpperCase() === norm) || null;
+}
+
+function normalizeLangCode(lang) {
+  const raw = String(lang || "").trim().toLowerCase();
+  if (!raw) return "";
+  return raw.split(/[-_]/)[0];
+}
+
+function inferBookSourceLang(book) {
+  if (!book) return "";
+  const explicit = normalizeLangCode(book.source_lang || book.language || book.lang);
+  if (explicit && LANG_META[explicit]) return explicit;
+  const title = String(book.title || "");
+  const author = String(book.author || "");
+  const combined = `${title} ${author}`;
+  if (
+    JAPANESE_SCRIPT_RE.test(combined) ||
+    /\(\s*(?:japanese\s+edition|日本語)\s*\)/i.test(title)
+  ) {
+    return "ja";
+  }
+  if (VIETNAMESE_DIACRITICS_RE.test(combined)) {
+    return "vi";
+  }
+  if (/\(\s*english\s+edition\s*\)/i.test(title) || /[A-Za-z]/.test(title)) {
+    return "en";
+  }
+  return "";
+}
+
+function getRunningLanguageTarget(localBook, queueItem = null) {
+  const job = localBook?.latest_job;
+  if (job?.status === "running") {
+    const jobType = String(job.job_type || "");
+    const phase = String(job.phase || "");
+    const targetLang = normalizeLangCode(job.request?.target_lang);
+    const isTranslationPhase =
+      phase === "translating" ||
+      ["translation", "translation_preview", "translation_title", "translation_audit"].includes(
+        jobType
+      ) ||
+      (phase === "building" && /bản dịch/i.test(job.message || ""));
+    if (isTranslationPhase && targetLang) {
+      return { runningLang: targetLang, runningOriginal: false };
+    }
+    return { runningLang: "", runningOriginal: true };
+  }
+  if (queueItem && ["capturing", "captured", "processing"].includes(queueItem.status)) {
+    const queueTarget = normalizeLangCode(
+      queueItem.target_lang || batchQueueState?.target_lang
+    );
+    if (
+      queueItem.status === "processing" &&
+      queueTarget &&
+      localBook?.editions?.original?.ready
+    ) {
+      return { runningLang: queueTarget, runningOriginal: false };
+    }
+    return { runningLang: "", runningOriginal: true };
+  }
+  return { runningLang: "", runningOriginal: false };
+}
+
+function renderBookLanguageChipsHtml(localBook, { libBook = null, queueItem = null } = {}) {
+  const editions = localBook?.editions || {};
+  const verifiedSourceLang = normalizeLangCode(localBook?.source_lang);
+  const shelfFallback = libBook || (localBook?.asin ? getShelfBookByAsin(localBook.asin) : null);
+  const inferredSourceLang = !verifiedSourceLang
+    ? inferBookSourceLang(shelfFallback || localBook)
+    : "";
+  const sourceLang = verifiedSourceLang || inferredSourceLang;
+  const { runningLang, runningOriginal } = getRunningLanguageTarget(localBook, queueItem);
+
+  const hasOriginalReady = Boolean(
+    localBook &&
+      (editions.original?.ready ||
+        localBook.is_merged ||
+        localBook.capture_state === "complete")
+  );
+  const isUnsafeLocalCapture = Boolean(
+    localBook &&
+      !hasOriginalReady &&
+      (localBook.page_count > 0 ||
+        ["partial", "incomplete", "unverified"].includes(localBook.capture_state))
+  );
+
+  const extraCodes = Object.keys(editions)
+    .filter((code) => code !== "original" && !DISPLAY_LANG_CODES.includes(code))
+    .filter((code) => editions[code]?.ready || editions[code]?.partial);
+  const codes = [...DISPLAY_LANG_CODES, ...extraCodes];
+  if (sourceLang && !codes.includes(sourceLang)) {
+    codes.unshift(sourceLang);
+  }
+  if (runningLang && !codes.includes(runningLang)) {
+    codes.push(runningLang);
+  }
+
+  const chipsHtml = codes
+    .map((code) => {
+      const shortCode = code.toUpperCase();
+      const langLabel = LANG_META[code]?.label || shortCode;
+      const edition = editions[code];
+      const isTranslated = Boolean(edition?.ready);
+      const partialInfo = edition?.partial;
+      const isSource = Boolean(sourceLang && sourceLang === code);
+
+      let stateClass = "is-empty";
+      let tooltip = `${langLabel}: Chưa có`;
+
+      if (runningLang === code || (runningOriginal && isSource)) {
+        stateClass = "is-running";
+        tooltip =
+          runningLang === code
+            ? `${langLabel}: Đang dịch...`
+            : `${langLabel}: Đang xử lý bản gốc...`;
+      } else if (isTranslated) {
+        stateClass = "is-translated";
+        tooltip = `${langLabel}: Bản dịch đã xong`;
+      } else if (isSource && verifiedSourceLang && hasOriginalReady) {
+        stateClass = "is-original";
+        tooltip = `${langLabel}: Bản gốc đã xong`;
+      } else if (partialInfo) {
+        stateClass = "is-partial";
+        const totalTxt = partialInfo.total > 0 ? `/${partialInfo.total}` : "";
+        tooltip = `${langLabel}: Đang dịch dở (${partialInfo.done}${totalTxt} cụm)`;
+      } else if (isSource && isUnsafeLocalCapture) {
+        stateClass = "is-partial";
+        tooltip = `${langLabel}: Bản gốc chưa hoàn tất`;
+      } else if (isSource && localBook && hasOriginalReady) {
+        stateClass = "is-original";
+        tooltip = `${langLabel}: Bản gốc đã xong`;
+      } else if (isSource) {
+        stateClass = "is-inferred";
+        tooltip = `${langLabel}: Ngôn ngữ gốc dự kiến (chưa tải)`;
+      }
+
+      return `<span class="lang-chip ${stateClass}" title="${escapeHtml(tooltip)}">${escapeHtml(shortCode)}</span>`;
+    })
+    .join("");
+
+  return `<span class="lang-chips" aria-label="Trạng thái ngôn ngữ">${chipsHtml}</span>`;
+}
+
 function getActiveBatchItemByAsin(asin) {
   const norm = String(asin || "").trim().toUpperCase();
   const items = batchQueueState?.items || [];
@@ -650,21 +806,14 @@ function getShelfBookStatus(libBook) {
       (lang) => lang !== "original" && editions[lang]?.ready
     );
     const hasOriginal = Boolean(editions.original?.ready);
-    if (translatedLangs.length) {
+    if (translatedLangs.length || hasOriginal || localBook.capture_state === "complete") {
       isDownloaded = true;
-      badges.push({
-        text: `✓ Đã dịch ${translatedLangs.map((l) => l.toUpperCase()).join(", ")}`,
-        cls: "completed"
-      });
-    } else if (hasOriginal) {
-      isDownloaded = true;
-      badges.push({ text: "✓ Bản gốc", cls: "completed" });
-    } else if (localBook.capture_state === "complete") {
-      isDownloaded = true;
-      badges.push({ text: `✓ Đã lấy ${localBook.page_count} trang`, cls: "completed" });
+      if (localBook.page_count > 0) {
+        badges.push({ text: `${localBook.page_count} tr.`, cls: "completed" });
+      }
     } else if (localBook.page_count > 0) {
       badges.push({ text: `Đang tải dở (${localBook.page_count} tr.)`, cls: "stopped" });
-    } else {
+    } else if (!queueItem) {
       badges.push({ text: "Chưa tải", cls: "muted" });
     }
   } else if (!queueItem) {
@@ -788,11 +937,12 @@ function renderAmazonShelf() {
     return;
   }
 
+  const prevScrollTop = listEl.scrollTop;
   listEl.innerHTML = filtered
     .map((b) => {
       const asin = String(b.asin || "").toUpperCase();
       const checked = selectedShelfAsins.has(asin);
-      const { localBook, badges } = getShelfBookStatus(b);
+      const { localBook, queueItem, badges } = getShelfBookStatus(b);
       const safeTitle = escapeHtml(b.title || asin);
       const safeAuthor = escapeHtml(b.author || "Chưa rõ tác giả");
       const coverUrl = b.cover_url && /^https:\/\//i.test(b.cover_url) ? escapeHtml(b.cover_url) : "";
@@ -804,6 +954,10 @@ function renderAmazonShelf() {
         : isPersonalDoc
         ? `<span class="shelf-tag">Tài liệu</span>`
         : "";
+      const langChipsHtml = renderBookLanguageChipsHtml(localBook, {
+        libBook: b,
+        queueItem
+      });
       const badgesHtml = badges
         .map((bg) => `<span class="status-pill ${bg.cls}">${escapeHtml(bg.text)}</span>`)
         .join("");
@@ -822,6 +976,7 @@ function renderAmazonShelf() {
             <div class="shelf-book-title">${safeTitle}</div>
             <div class="shelf-book-meta muted-text">${safeAuthor} · ${escapeHtml(asin)}</div>
             <div class="shelf-book-badges">
+              ${langChipsHtml}
               ${badgesHtml}
               ${extraTag}
             </div>
@@ -848,6 +1003,7 @@ function renderAmazonShelf() {
       { once: true }
     );
   });
+  listEl.scrollTop = prevScrollTop;
 }
 
 function renderBatchQueue() {
@@ -969,6 +1125,7 @@ async function loadBooks(keepView = true) {
   renderSidebar();
   renderAmazonShelf();
   renderBatchQueue();
+  renderFloatingJobBar();
   if (currentBookId) {
     const stillExists = books.some((b) => b.book_id === currentBookId);
     if (stillExists) {
@@ -996,24 +1153,25 @@ function renderSidebar() {
   listEl.innerHTML = books
     .map((b) => {
       const running = b.latest_job?.status === "running";
-      let statusHtml = `<span>${b.page_count} trang</span>`;
-      if (running) {
-        statusHtml = `<span class="tag-running">⏳ Đang chạy</span>`;
-      } else if (b.capture_state === "incomplete") {
-        statusHtml = `<span class="tag-partial">⚠️ Thiếu chương</span>`;
-      } else if (b.capture_state === "unverified") {
-        statusHtml = `<span class="tag-partial">⚠️ Chưa xác minh</span>`;
-      } else if (b.capture_state === "partial") {
-        statusHtml = `<span class="tag-partial">⏸ Lấy dở</span>`;
-      } else if (b.exports?.length) {
-        statusHtml = `<span>${b.exports.length} tệp EPUB</span>`;
-      }
+      const warnTitle =
+        b.capture_state === "incomplete"
+          ? "Thiếu chương"
+          : b.capture_state === "unverified"
+          ? "Chưa xác minh phần đầu"
+          : b.capture_state === "partial"
+          ? "Chưa lấy hết trang"
+          : "";
+      const warnIcon =
+        !running && warnTitle
+          ? `<span class="book-item-warn" title="${escapeHtml(warnTitle)}">⚠️</span>`
+          : "";
+      const langChipsHtml = renderBookLanguageChipsHtml(b);
       return `
       <div class="book-item ${b.book_id === currentBookId ? "active" : ""}" data-id="${escapeHtml(b.book_id)}">
         <div class="book-item-title">${escapeHtml(b.title)}</div>
         <div class="book-item-meta">
-          <span>${b.page_count} trang</span>
-          ${statusHtml}
+          <span class="book-item-pages">${b.page_count} trang${warnIcon}</span>
+          ${langChipsHtml}
         </div>
       </div>`;
     })
@@ -1056,18 +1214,25 @@ function syncBookSummaryIntoSidebar(detail) {
     prev.title !== detail.title ||
     prev.page_count !== detail.page_count ||
     prev.capture_state !== detail.capture_state ||
+    prev.source_lang !== detail.source_lang ||
     prevJobStatus !== nextJobStatus ||
-    prevExports !== nextExports;
+    prevExports !== nextExports ||
+    JSON.stringify(prev.editions || {}) !== JSON.stringify(detail.editions || {});
   books[idx] = {
     ...prev,
     title: detail.title,
     page_count: detail.page_count,
     capture_state: detail.capture_state,
+    source_lang: detail.source_lang,
+    editions: detail.editions,
     exports: detail.exports,
     latest_job: detail.latest_job
   };
   if (changed) {
     renderSidebar();
+  }
+  if (typeof renderFloatingJobBar === "function") {
+    renderFloatingJobBar();
   }
 }
 
@@ -1218,10 +1383,109 @@ function renderDetailView() {
   updateMissingAiBanner();
 }
 
+let activeFloatingJobBookId = null;
+
+function collectActiveFloatingJobs() {
+  const byBookId = new Map();
+  for (const b of books) {
+    if (b?.latest_job?.status === "running") {
+      byBookId.set(b.book_id, {
+        book_id: b.book_id,
+        title: b.title || b.book_id,
+        job: b.latest_job
+      });
+    }
+  }
+  if (currentBookId && currentBookDetail?.book_id === currentBookId) {
+    const detailJob = currentBookDetail.latest_job;
+    if (detailJob?.status === "running") {
+      const existing = byBookId.get(currentBookDetail.book_id)?.job;
+      const detailTs = Date.parse(detailJob.updated_at || detailJob.created_at || 0) || 0;
+      const existingTs = Date.parse(existing?.updated_at || existing?.created_at || 0) || 0;
+      if (!existing || detailTs >= existingTs) {
+        byBookId.set(currentBookDetail.book_id, {
+          book_id: currentBookDetail.book_id,
+          title: currentBookDetail.title || currentBookDetail.book_id,
+          job: detailJob
+        });
+      }
+    } else {
+      byBookId.delete(currentBookDetail.book_id);
+    }
+  }
+  return Array.from(byBookId.values()).sort(
+    (a, b) =>
+      Date.parse(b.job.updated_at || b.job.created_at || 0) -
+      Date.parse(a.job.updated_at || a.job.created_at || 0)
+  );
+}
+
+function renderFloatingJobBar() {
+  const bar = $("floatingJobBar");
+  if (!bar) return;
+
+  const runningBooks = collectActiveFloatingJobs();
+  let primary = null;
+  if (runningBooks.length) {
+    const currentRunning = runningBooks.find((item) => item.book_id === currentBookId);
+    primary = currentRunning || runningBooks[0];
+  } else if (amazonStatus?.library_job?.status === "running") {
+    primary = {
+      book_id: "__amazon_library__",
+      title: "Đồng bộ tủ sách Amazon",
+      job: amazonStatus.library_job
+    };
+  }
+
+  if (!primary) {
+    activeFloatingJobBookId = null;
+    bar.hidden = true;
+    document.body.classList.remove("has-floating-job");
+    return;
+  }
+
+  const { book_id: bookId, title, job } = primary;
+  const isLibrarySync = bookId === "__amazon_library__";
+  activeFloatingJobBookId = bookId;
+  bar.hidden = false;
+  document.body.classList.add("has-floating-job");
+
+  $("floatingJobTitle").textContent = title;
+  $("floatingJobJumpBtn").title = isLibrarySync
+    ? "Mở Tủ sách Amazon"
+    : `Mở chi tiết: ${title}`;
+  $("floatingJobMessage").textContent = job.message || "Đang xử lý…";
+
+  const extraCount = Math.max(0, runningBooks.length - 1);
+  const moreBadge = $("floatingJobMoreBadge");
+  moreBadge.hidden = extraCount === 0;
+  moreBadge.textContent = extraCount > 0 ? `+${extraCount} khác` : "";
+
+  const counterEl = $("floatingJobCounter");
+  const fillEl = $("floatingJobProgressBar");
+  if (job.total > 0) {
+    const pct = Math.min(100, Math.round((job.done / job.total) * 100));
+    counterEl.hidden = false;
+    counterEl.textContent = `${job.done}/${job.total} (${pct}%)`;
+    fillEl.classList.remove("is-indeterminate");
+    fillEl.style.width = `${pct}%`;
+  } else {
+    counterEl.hidden = true;
+    counterEl.textContent = "";
+    fillEl.classList.add("is-indeterminate");
+    fillEl.style.width = "38%";
+  }
+
+  const stopBtn = $("floatingJobStopBtn");
+  stopBtn.hidden = isLibrarySync;
+  if (!isLibrarySync) {
+    stopBtn.disabled = /đang gửi tín hiệu dừng/i.test(job.message || "");
+    stopBtn.textContent = stopBtn.disabled ? "⏳ Đang dừng" : "⏹ Dừng";
+  }
+}
+
 function renderJobBanner(job) {
-  const sidebarStatus = $("sidebarJobStatus");
-  sidebarStatus.hidden = job?.status !== "running";
-  sidebarStatus.textContent = job?.status === "running" ? (job.message || "Đang xử lý sách…") : "";
+  renderFloatingJobBar();
   const panel = $("jobPanel");
   if (!job) {
     panel.style.display = "none";
@@ -3027,6 +3291,35 @@ $("stopJobBtn").addEventListener("click", async () => {
   await refreshCurrentBook();
 });
 
+$("floatingJobJumpBtn")?.addEventListener("click", () => {
+  if (!activeFloatingJobBookId) return;
+  if (activeFloatingJobBookId === "__amazon_library__") {
+    switchView("new");
+    $("amazonShelfSection")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  selectBook(activeFloatingJobBookId);
+});
+
+$("floatingJobStopBtn")?.addEventListener("click", async () => {
+  if (!activeFloatingJobBookId || activeFloatingJobBookId === "__amazon_library__") return;
+  const targetId = activeFloatingJobBookId;
+  const btn = $("floatingJobStopBtn");
+  btn.disabled = true;
+  btn.textContent = "⏳ Đang dừng";
+  try {
+    await api(`/api/books/${encodeURIComponent(targetId)}/stop`, { method: "POST" });
+    if (currentBookId === targetId) {
+      await refreshCurrentBook();
+    } else {
+      await loadBooks(true);
+    }
+  } catch (err) {
+    alert(err.message);
+    renderFloatingJobBar();
+  }
+});
+
 // Manual Mac / Upload
 $("createManualMacBtn").addEventListener("click", () => {
   $("newBookTitle").value = "";
@@ -4463,7 +4756,11 @@ async function pollLoop() {
   try {
     await loadAmazonStatus();
     const hasSidebarRunning = books.some((b) => b.latest_job?.status === "running");
-    let shouldReloadBooks = hasSidebarRunning;
+    const batchRunning =
+      typeof batchQueueState !== "undefined" && batchQueueState?.status === "running";
+    const browserBusy =
+      typeof amazonStatus !== "undefined" && Boolean(amazonStatus?.browser_session?.active);
+    let shouldReloadBooks = hasSidebarRunning || batchRunning || browserBusy;
     let currentChanged = false;
     if (currentBookId) {
       const prevCount = currentBookDetail?.page_count || 0;
@@ -4480,9 +4777,27 @@ async function pollLoop() {
       }
     }
     if (shouldReloadBooks) {
+      const prevShelfSig = books
+        .map(
+          (b) =>
+            `${b.book_id}:${b.page_count}:${b.capture_state}:${b.source_lang || ""}:${b.latest_job?.status || ""}:${JSON.stringify(b.editions || {})}`
+        )
+        .join("|");
       const res = await api("/api/books");
       books = res.books || [];
+      const nextShelfSig = books
+        .map(
+          (b) =>
+            `${b.book_id}:${b.page_count}:${b.capture_state}:${b.source_lang || ""}:${b.latest_job?.status || ""}:${JSON.stringify(b.editions || {})}`
+        )
+        .join("|");
       renderSidebar();
+      if (nextShelfSig !== prevShelfSig && typeof renderAmazonShelf === "function") {
+        renderAmazonShelf();
+      }
+      if (typeof renderFloatingJobBar === "function") {
+        renderFloatingJobBar();
+      }
       if (currentChanged && currentView === "reader") {
         await loadPreviewData();
       }
