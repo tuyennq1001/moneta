@@ -92,6 +92,10 @@ $("editionsMatrix").addEventListener("focusout", (event) => {
   if (!event.target.matches(".edition-source-select")) return;
   window.setTimeout(() => {
     if (document.activeElement?.matches("#editionsMatrix .edition-source-select")) return;
+    if (hasOpenEditionMenu()) {
+      editionsMatrixRenderDeferred = true;
+      return;
+    }
     if (currentView !== "detail" || !currentBookDetail) return;
     renderEditionsMatrix(
       currentBookDetail,
@@ -1150,8 +1154,12 @@ function renderDetailView() {
   const sourceSelectIsActive = document.activeElement?.matches(
     "#editionsMatrix .edition-source-select"
   );
-  if (!translationPanelVisible && !sourceSelectIsActive) {
+  const editionMenuIsOpen = hasOpenEditionMenu();
+  if (!translationPanelVisible && !sourceSelectIsActive && !editionMenuIsOpen) {
+    editionsMatrixRenderDeferred = false;
     renderEditionsMatrix(b, isRunning);
+  } else if (editionMenuIsOpen) {
+    editionsMatrixRenderDeferred = true;
   }
   updateMissingAiBanner();
 }
@@ -1203,12 +1211,37 @@ function renderJobBanner(job) {
 const openEditionHistoryKeys = new Set();
 let activeEditionMenu = null;
 let editionMenuGlobalListenersBound = false;
+let editionsMatrixRenderDeferred = false;
+let deferredEditionsFlushTimer = null;
 
-function closeActiveEditionMenu() {
+function hasOpenEditionMenu() {
+  return Boolean(
+    activeEditionMenu && $("editionsMatrix")?.contains(activeEditionMenu.trigger)
+  );
+}
+
+function flushDeferredEditionsMatrix() {
+  if (!editionsMatrixRenderDeferred) return;
+  editionsMatrixRenderDeferred = false;
+  if (deferredEditionsFlushTimer) {
+    window.clearTimeout(deferredEditionsFlushTimer);
+  }
+  deferredEditionsFlushTimer = window.setTimeout(() => {
+    deferredEditionsFlushTimer = null;
+    if (hasOpenEditionMenu()) return;
+    if (currentView !== "detail" || !currentBookDetail) return;
+    renderDetailView();
+  }, 0);
+}
+
+function closeActiveEditionMenu(flushDeferred = true) {
   if (!activeEditionMenu) return;
   activeEditionMenu.popover.hidden = true;
   activeEditionMenu.trigger.setAttribute("aria-expanded", "false");
   activeEditionMenu = null;
+  if (flushDeferred) {
+    flushDeferredEditionsMatrix();
+  }
 }
 
 function bindEditionMenuGlobalListeners() {
@@ -1226,11 +1259,14 @@ function bindEditionMenuGlobalListeners() {
     }
   });
   window.addEventListener("resize", closeActiveEditionMenu);
-  window.addEventListener("scroll", closeActiveEditionMenu, { capture: true });
+  window.addEventListener("scroll", (event) => {
+    if (activeEditionMenu?.popover.contains(event.target)) return;
+    closeActiveEditionMenu();
+  }, { capture: true });
 }
 
 function openEditionMenu(trigger, popover) {
-  closeActiveEditionMenu();
+  closeActiveEditionMenu(false);
   popover.hidden = false;
   const trigRect = trigger.getBoundingClientRect();
   const popRect = popover.getBoundingClientRect();
@@ -1258,7 +1294,12 @@ function renderEditionMoreMenu(label, itemsHtml) {
 }
 
 function renderEditionsMatrix(b, isRunning) {
-  closeActiveEditionMenu();
+  editionsMatrixRenderDeferred = false;
+  if (deferredEditionsFlushTimer) {
+    window.clearTimeout(deferredEditionsFlushTimer);
+    deferredEditionsFlushTimer = null;
+  }
+  closeActiveEditionMenu(false);
   const translationPanelBusy = Boolean(
     translationPanelState?.busy || translationPanelState?.loadingModels
   );

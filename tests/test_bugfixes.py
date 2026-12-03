@@ -411,3 +411,68 @@ def test_publisher_toc_ignores_printed_toc_page_entries():
     )
     sizes = {title: len(items) for title, items in chapters}
     assert all(n >= 2 for title, n in sizes.items() if "First" in title or title == "Introduction"), sizes
+
+
+def test_edition_more_menu_survives_detail_poll_refresh():
+    import subprocess
+    from pathlib import Path
+
+    app_js = Path("kindle_export/static/app.js")
+    syntax = subprocess.run(["node", "--check", str(app_js)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+    src = app_js.read_text(encoding="utf-8")
+    assert "const editionMenuIsOpen = hasOpenEditionMenu();" in src
+    assert "if (!translationPanelVisible && !sourceSelectIsActive && !editionMenuIsOpen)" in src
+    assert "else if (editionMenuIsOpen)" in src
+    assert "closeActiveEditionMenu(false);" in src
+
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync("kindle_export/static/app.js", "utf8");
+const start = src.indexOf("const openEditionHistoryKeys");
+const end = src.indexOf("function renderEditionMoreMenu");
+const snippet = src.slice(start, end);
+
+let triggerAttrs = {};
+const trigger = {
+  setAttribute(k, v) { triggerAttrs[k] = v; },
+  getBoundingClientRect() { return { right: 500, bottom: 200, top: 170 }; },
+};
+const popover = {
+  hidden: true,
+  style: {},
+  contains() { return false; },
+  getBoundingClientRect() { return { width: 180, height: 120 }; },
+};
+let renderCalls = 0;
+let timers = [];
+const ctx = {
+  $: (id) => id === "editionsMatrix" ? { contains: (el) => el === trigger } : null,
+  currentView: "detail",
+  currentBookDetail: { book_id: "b1" },
+  renderDetailView() { renderCalls += 1; },
+  window: {
+    innerWidth: 1200,
+    innerHeight: 800,
+    setTimeout(fn) { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+    addEventListener() {},
+  },
+  document: { addEventListener() {} },
+};
+vm.runInNewContext(
+  snippet + "; this._api = { openEditionMenu, closeActiveEditionMenu, hasOpenEditionMenu, setDeferred: (v) => { editionsMatrixRenderDeferred = v; } };",
+  ctx
+);
+ctx._api.openEditionMenu(trigger, popover);
+if (!ctx._api.hasOpenEditionMenu() || popover.hidden) throw new Error("Menu should be open");
+ctx._api.setDeferred(true);
+ctx._api.closeActiveEditionMenu();
+if (ctx._api.hasOpenEditionMenu() || !popover.hidden) throw new Error("Menu should close");
+while (timers.length) timers.shift()();
+if (renderCalls !== 1) throw new Error("Expected 1 deferred render after menu close, got " + renderCalls);
+"""
+    run = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr + run.stdout
