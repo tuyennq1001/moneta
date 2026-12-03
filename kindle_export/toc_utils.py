@@ -23,7 +23,7 @@ _ROMAN_NUMERAL_RE = re.compile(r"^[IVXLCDMivxlcdm]{1,5}$")
 _LEADING_NUM_PREFIX_RE = re.compile(
     r"^(?:序章\s*|(?:chapter|part|chương|chapitre|cap[ií]tulo|kapitel|capitolo|unit|lesson)\s*"
     r"[0-9ivxlcdm]+[\.．:：\-–—]?\s*|제\s*[0-9０-９]+\s*장\s*|"
-    r"\d+[\.\):：\-]\s*|第\s*[\d０-９一二三四五六七八九十百〇零]+\s*[章節回部]\s*)",
+    r"ch\.?\s*\d+\s*[\.\):：\-–—]\s*|\d+[\.\):：\-]\s*|\d{1,2}\s+|第\s*[\d０-９一二三四五六七八九十百〇零]+\s*[章節回部]\s*)",
     re.IGNORECASE,
 )
 _STANDALONE_CHAPTER_RE = re.compile(
@@ -254,14 +254,14 @@ def _find_pub_match(
     for idx in range(max(0, search_start), len(blocks)):
         blk = blocks[idx]
         source_text = src_by_id.get(blk.id, blk).text.strip()
+        if toc_pages and blk.source_pages and all(p in toc_pages for p in blk.source_pages):
+            continue
         if blk.type == "paragraph" and not _is_chapter_marker(source_text):
             if any(
                 _title_match_score(candidate, label) >= 0.99
                 for candidate in (source_text, blk.text.strip())
             ):
                 return idx, 1.0
-            continue
-        if toc_pages and blk.source_pages and all(p in toc_pages for p in blk.source_pages):
             continue
         best_score = 0.0
         for _, candidate in _heading_candidates(blocks, idx, src_by_id):
@@ -440,6 +440,14 @@ def _find_printed_toc_pages(
                     break
                 if nb.type == "heading" and is_noise_heading(nb.text):
                     # Likely Chapter 1 starting with standalone number "1"
+                    break
+                if (
+                    nb.type == "heading"
+                    and j + 1 < len(blocks)
+                    and blocks[j + 1].type == "paragraph"
+                    and len(blocks[j + 1].text.strip()) > 100
+                ):
+                    # Heading followed by body prose starts real content, not the TOC.
                     break
                 if nb.source_pages:
                     toc_pages.update(nb.source_pages)

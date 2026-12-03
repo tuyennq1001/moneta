@@ -1645,8 +1645,7 @@ def run_web_autopilot_capture(
                                 "saved_pages": 0,
                                 "total_pages": len(workspace.list_pages()),
                             }
-                        cur_md5 = analyze_page_image(cur_bytes)["md5"]
-                        if cur_md5 not in tracker.seen_md5s:
+                        if not tracker.has_seen_image(analyze_page_image(cur_bytes), cur_bytes):
                             effective_dir, start_verified = _rewind_to_book_beginning(
                                 page,
                                 img_selector,
@@ -1788,8 +1787,9 @@ def run_web_autopilot_capture(
                                 page.wait_for_timeout(150)
                             except Exception:
                                 pass
+                            next_control = _next_page_control(page, effective_dir)
                             next_still_exists = (
-                                page.locator('button[aria-label="Next page"], button[title="Next page"]').count() > 0
+                                next_control is not None and not _is_control_disabled(next_control)
                             )
                             dup_md5 = ingest_res.get("md5")
                             arrow_key = "ArrowLeft" if effective_dir == "left" else "ArrowRight"

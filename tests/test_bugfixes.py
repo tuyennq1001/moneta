@@ -352,3 +352,62 @@ def test_ocr_failure_summary_is_grouped():
     failed = [(f"page_{i:04d}.png", "Thất bại: ChatGPT lỗi") for i in range(2, 103)]
     msg = _format_ocr_failure_summary(failed, aborted_early=False)
     assert msg.count("ChatGPT lỗi") == 1 and "101 trang" in msg
+
+
+def test_near_duplicate_signature_tolerates_tiny_pixel_noise(tmp_path):
+    from PIL import Image, ImageDraw
+
+    from kindle_export.storage import analyze_page_image, signatures_match
+
+    base = Image.new("RGB", (800, 600), "white")
+    ImageDraw.Draw(base).text((100, 200), "Hello Kindle page", fill="black")
+    noisy = base.copy()
+    noisy.putpixel((400, 300), (64, 64, 64))
+    other = Image.new("RGB", (800, 600), "white")
+    ImageDraw.Draw(other).rectangle((100, 100, 700, 500), fill="black")
+    a, b, c = (analyze_page_image(_png_bytes(i)) for i in (base, noisy, other))
+    assert a["md5"] != b["md5"]
+    assert signatures_match(a["signature"], b["signature"])
+    assert not signatures_match(a["signature"], c["signature"])
+    from kindle_export.storage import near_duplicate_images
+
+    assert near_duplicate_images(_png_bytes(base), _png_bytes(noisy))
+    assert not near_duplicate_images(_png_bytes(base), _png_bytes(other))
+
+
+def _png_bytes(image):
+    from io import BytesIO
+
+    buf = BytesIO()
+    image.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_publisher_toc_ignores_printed_toc_page_entries():
+    from kindle_export.models import DocumentBlock
+    from kindle_export.toc_utils import group_blocks_into_chapters
+
+    def blk(i, type_, text, page):
+        return DocumentBlock(id=f"b{i}", type=type_, level=1 if type_ == "heading" else 0,
+                             text=text, source_pages=[page])
+
+    long = "This is a long body paragraph that clearly belongs to real content and not the TOC. " * 2
+    blocks = [
+        blk(0, "heading", "Table of Contents", "page_0001.png"),
+        blk(1, "paragraph", "Introduction", "page_0001.png"),
+        blk(2, "paragraph", "Ch 1 - First chapter", "page_0001.png"),
+        blk(3, "heading", "Introduction", "page_0002.png"),
+        blk(4, "paragraph", long, "page_0002.png"),
+        blk(5, "heading", "1 First chapter", "page_0003.png"),
+        blk(6, "paragraph", long, "page_0003.png"),
+    ]
+    toc = [
+        {"label": "Introduction", "tocPositionId": 10},
+        {"label": "Ch 1 - First chapter", "tocPositionId": 500},
+    ]
+    chapters = group_blocks_into_chapters(
+        blocks=blocks, fallback_title="Book", book_title="Book", pub_title="Book",
+        book_author="", publisher_toc=toc,
+    )
+    sizes = {title: len(items) for title, items in chapters}
+    assert all(n >= 2 for title, n in sizes.items() if "First" in title or title == "Introduction"), sizes

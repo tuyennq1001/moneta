@@ -13,7 +13,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, ImageStat
+from PIL import Image, ImageChops, ImageStat
 
 from .config import BOOKS_DIR
 from .capture_validation import validate_capture_files
@@ -146,6 +146,40 @@ def crop_content_region(
     return img.crop((left, top, right, bottom))
 
 
+SIGNATURE_SIZE = (64, 64)
+NEAR_DUP_MAX_DIFF = 16
+NEAR_DUP_MEAN_DIFF = 0.1
+
+
+def signatures_match(a: bytes | None, b: bytes | None) -> bool:
+    """Tolerant page comparison: Kindle may shift 1-8 pixels between renders."""
+    if not a or not b or len(a) != len(b):
+        return False
+    diffs = [abs(x - y) for x, y in zip(a, b)]
+    return max(diffs) <= NEAR_DUP_MAX_DIFF and sum(diffs) / len(diffs) <= NEAR_DUP_MEAN_DIFF
+
+
+NEAR_DUP_MAX_PIXELS = 12
+NEAR_DUP_PIXEL_DELTA = 32
+
+
+def near_duplicate_images(a: bytes | Path, b: bytes | Path) -> bool:
+    """Full-resolution check: at most a handful of pixels may differ."""
+    def _load(src: bytes | Path) -> Image.Image:
+        img = Image.open(BytesIO(src) if isinstance(src, (bytes, bytearray)) else src)
+        with img:
+            return crop_content_region(img.convert("RGB")).convert("L")
+
+    try:
+        ga, gb = _load(a), _load(b)
+    except Exception:
+        return False
+    if ga.size != gb.size:
+        return False
+    hist = ImageChops.difference(ga, gb).histogram()
+    return sum(hist[NEAR_DUP_PIXEL_DELTA + 1 :]) <= NEAR_DUP_MAX_PIXELS
+
+
 def analyze_page_image(image_bytes_or_path: bytes | Path) -> dict[str, Any]:
     """Compute MD5 on central content region and detect DRM black/blank screens."""
     if isinstance(image_bytes_or_path, (bytes, bytearray)):
@@ -168,7 +202,9 @@ def analyze_page_image(image_bytes_or_path: bytes | Path) -> dict[str, Any]:
         is_black_drm = (max_v < 15) or (mean_v < 10 and stddev_v < 3.0)
 
         md5_hash = hashlib.md5(cropped.tobytes()).hexdigest()
+        signature = gray.resize(SIGNATURE_SIZE, Image.Resampling.BOX).tobytes()
         return {
+            "signature": signature,
             "width": w,
             "height": h,
             "md5": md5_hash,
