@@ -208,6 +208,7 @@ def _group_blocks_into_chapters(
     publisher_toc: list[dict] | None = None,
     source_blocks: list[DocumentBlock] | None = None,
     preferred_frontmatter_title: str = "",
+    pub_last_position: int | None = None,
 ) -> list[tuple[str, list[DocumentBlock], bool]]:
     """Return (title, blocks, include_in_toc) tuples for EPUB XHTML generation."""
     logical_chapters = group_blocks_into_chapters(
@@ -220,6 +221,7 @@ def _group_blocks_into_chapters(
         publisher_toc=publisher_toc,
         source_blocks=source_blocks,
         preferred_frontmatter_title=preferred_frontmatter_title,
+        pub_last_position=pub_last_position,
     )
 
     # Split huge chapters into manageable XHTML files for Kindle E-Ink smoothness,
@@ -427,6 +429,7 @@ def build_epub_file(
         if mode == "translated"
         else None,
         preferred_frontmatter_title=translated_title,
+        pub_last_position=toc_ctx.get("pub_last_position"),
     )
 
     chapter_items: list[epub.EpubHtml] = []

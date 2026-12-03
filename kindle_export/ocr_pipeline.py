@@ -63,12 +63,33 @@ TERMINAL_PUNCTUATION = set(
     "。！？…‥」』）】〕〉》］.!?”’\"':;：；―—"
 )
 LIST_PREFIX_RE = re.compile(r"^(?:[・•●○▪▫\-*※]|(?:\d+|[①-⑳]|[一二三四五六七八九十]+)[\.．、\)）])")
+COLOPHON_CREDIT_LINE_RE = re.compile(
+    r"^(?:底本装丁|底本装画|装丁|装画|カバーイラスト|カバーデザイン|デザイン|編集|発行所?|印刷所?|著者|訳者|監修|原作|イラスト|写真|奥付)"
+    r"(?:[\s\u3000:：].*)?$"
+)
 CJK_LANGS = {"ja", "zh", "zh-cn", "zh-tw", "ko"}
 
 
 def is_cjk_lang(lang: str) -> bool:
     base = (lang or "").lower().split("-")[0]
     return base in {"ja", "zh"}
+
+
+def should_reset_prose_after_page(
+    page_text_chars: int,
+    last_block: DocumentBlock | None,
+    page_has_sentence_punct: bool = False,
+) -> bool:
+    """Do not merge across a sparse standalone page (title, credits, epigraph)."""
+    if last_block is None or last_block.type != "paragraph":
+        return False
+    if page_has_sentence_punct:
+        return False
+    return (
+        0 < page_text_chars < 60
+        and len(last_block.source_pages) == 1
+        and len(last_block.text.strip()) <= 30
+    )
 
 
 def should_merge_paragraphs(prev_text: str, next_text: str, lang: str) -> bool:
@@ -83,6 +104,10 @@ def should_merge_paragraphs(prev_text: str, next_text: str, lang: str) -> bool:
 
     # Do not merge ultra-short standalone labels (like "目次", "凡例", author sign-off)
     if len(p) <= 3 and not p.endswith(("、", ",")):
+        return False
+
+    # Do not merge short credit/colophon lines (e.g. "底本装画　loundraw") into body text
+    if len(p) <= 40 and COLOPHON_CREDIT_LINE_RE.match(p):
         return False
 
     last_ch = p[-1]
@@ -561,6 +586,8 @@ def merge_pages_into_document(
 
         checked_first_textual_on_page = False
         ill_idx = 1
+        page_text_chars = 0
+        page_has_sentence_punct = False
 
         for raw_blk in page_ocr.blocks:
             btype = raw_blk.type
@@ -588,6 +615,7 @@ def merge_pages_into_document(
             if btype == "heading":
                 if not clean_txt:
                     continue
+                page_text_chars += len(clean_txt)
                 checked_first_textual_on_page = True
                 last_prose_idx = None
                 lvl = raw_blk.level if raw_blk.level in (1, 2, 3) else 1
@@ -606,6 +634,9 @@ def merge_pages_into_document(
             if btype == "table":
                 if not raw_blk.table_rows:
                     continue
+                page_text_chars += len(clean_txt) + sum(
+                    len(cell) for row in raw_blk.table_rows for cell in row
+                )
                 checked_first_textual_on_page = True
                 last_prose_idx = None
                 merged_blocks.append(
@@ -623,6 +654,9 @@ def merge_pages_into_document(
             # Paragraph
             if not clean_txt:
                 continue
+            page_text_chars += len(clean_txt)
+            if any(ch in clean_txt for ch in ("。", "！", "？", "、", ".", "!", "?", ",")):
+                page_has_sentence_punct = True
 
             if not checked_first_textual_on_page:
                 checked_first_textual_on_page = True
@@ -647,6 +681,11 @@ def merge_pages_into_document(
             )
             last_prose_idx = len(merged_blocks) - 1
             block_seq += 1
+
+        if last_prose_idx is not None and should_reset_prose_after_page(
+            page_text_chars, merged_blocks[last_prose_idx], page_has_sentence_punct
+        ):
+            last_prose_idx = None
 
     if not cover_rel and (workspace.assets_dir / "cover.jpg").is_file():
         cover_rel = "assets/cover.jpg"

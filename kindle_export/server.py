@@ -60,6 +60,7 @@ from .ocr_pipeline import (
     load_valid_cached_ocr,
     run_ocr_pipeline,
     should_merge_paragraphs,
+    should_reset_prose_after_page,
 )
 from .storage import (
     BookWorkspace,
@@ -1320,6 +1321,8 @@ def _load_live_original_blocks(ws: BookWorkspace) -> tuple[list[DocumentBlock], 
         lang = cached.detected_language or "ja"
         checked_first = False
         ill_idx = 1
+        page_text_chars = 0
+        page_has_sentence_punct = False
         for raw_blk in cached.blocks:
             txt = (raw_blk.text or "").strip().lstrip("\u3000")
             if raw_blk.type == "illustration":
@@ -1341,6 +1344,7 @@ def _load_live_original_blocks(ws: BookWorkspace) -> tuple[list[DocumentBlock], 
             if raw_blk.type == "heading":
                 if not txt:
                     continue
+                page_text_chars += len(txt)
                 checked_first = True
                 last_prose_idx = None
                 blocks.append(
@@ -1357,6 +1361,9 @@ def _load_live_original_blocks(ws: BookWorkspace) -> tuple[list[DocumentBlock], 
             if raw_blk.type == "table":
                 if not raw_blk.table_rows:
                     continue
+                page_text_chars += len(txt) + sum(
+                    len(cell) for row in raw_blk.table_rows for cell in row
+                )
                 checked_first = True
                 last_prose_idx = None
                 blocks.append(
@@ -1372,10 +1379,15 @@ def _load_live_original_blocks(ws: BookWorkspace) -> tuple[list[DocumentBlock], 
                 continue
             if not txt:
                 continue
+            page_text_chars += len(txt)
+            if any(ch in txt for ch in ("。", "！", "？", "、", ".", "!", "?", ",")):
+                page_has_sentence_punct = True
             if not checked_first:
                 checked_first = True
                 if last_prose_idx is not None and should_merge_paragraphs(blocks[last_prose_idx].text, txt, lang):
                     blocks[last_prose_idx].text = join_broken_text(blocks[last_prose_idx].text, txt, lang)
+                    if p.name not in blocks[last_prose_idx].source_pages:
+                        blocks[last_prose_idx].source_pages.append(p.name)
                     continue
             blocks.append(
                 DocumentBlock(
@@ -1387,6 +1399,10 @@ def _load_live_original_blocks(ws: BookWorkspace) -> tuple[list[DocumentBlock], 
             )
             last_prose_idx = len(blocks) - 1
             seq += 1
+        if last_prose_idx is not None and should_reset_prose_after_page(
+            page_text_chars, blocks[last_prose_idx], page_has_sentence_punct
+        ):
+            last_prose_idx = None
 
     return blocks, processed, True
 
@@ -1508,6 +1524,7 @@ def _blocks_to_preview_chapters(
         publisher_toc=ctx.get("publisher_toc") or [],
         source_blocks=ctx.get("source_blocks") if use_source_toc else None,
         preferred_frontmatter_title=preferred_frontmatter_title,
+        pub_last_position=ctx.get("pub_last_position"),
     )
 
     chapters: list[dict[str, Any]] = []
