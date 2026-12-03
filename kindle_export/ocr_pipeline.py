@@ -19,6 +19,7 @@ from .models import (
     DocumentBlock,
     MergedDocument,
     OCRBlock,
+    utc_now_iso,
 )
 from .storage import (
     BookWorkspace,
@@ -690,11 +691,25 @@ def merge_pages_into_document(
     if not cover_rel and (workspace.assets_dir / "cover.jpg").is_file():
         cover_rel = "assets/cover.jpg"
 
+    provider_counts: Counter[str] = Counter()
+    model_counts: Counter[str] = Counter()
+    for _, page_ocr in cached_pages:
+        if page_ocr.provider.strip():
+            provider_counts[page_ocr.provider.strip()] += 1
+        if page_ocr.model.strip():
+            model_counts[page_ocr.model.strip()] += 1
+    ordered_models = [model for model, _ in model_counts.most_common()]
+    primary_provider = provider_counts.most_common(1)[0][0] if provider_counts else ""
+
     doc = MergedDocument(
         book_id=workspace.book_id,
         detected_language=primary_lang,
         cover_rel_path=cover_rel,
         content_fingerprint=document_fingerprint(merged_blocks),
+        ocr_provider=primary_provider,
+        ocr_model=", ".join(ordered_models),
+        ocr_models=ordered_models,
+        created_at=utc_now_iso(),
         total_pages=len(cached_pages),
         merged_sentence_count=merged_sentence_count,
         blocks=merged_blocks,

@@ -455,7 +455,7 @@ def test_batch_queue_ui_idle_status_and_home_button() -> None:
     from pathlib import Path
 
     html = Path("kindle_export/static/index.html").read_text(encoding="utf-8")
-    assert 'id="navNewBookBtn"' in html and "🏠 Home" in html
+    assert 'id="navNewBookBtn"' in html and 'data-tooltip="Home"' in html
 
     node_script = """
 const fs = require("fs");
@@ -471,7 +471,7 @@ for (const id of [
   "batchQueueNotice", "batchQueueResumeBtn", "batchQueueLoginBtn",
   "batchQueueStopBtn", "batchQueueClearBtn", "batchQueueList"
 ]) {
-  elements[id] = { hidden: false, textContent: "", className: "", innerHTML: "" };
+  elements[id] = { hidden: false, textContent: "", className: "", innerHTML: "", title: "", dataset: {}, setAttribute() {}, removeAttribute() {} };
 }
 const ctx = {
   $: (id) => elements[id],
@@ -493,8 +493,8 @@ ctx._render();
 if (elements.batchQueueStatusPill.textContent !== "Thất bại" || elements.batchQueueStatusPill.className !== "status-pill failed") {
   throw new Error("Expected failed pill, got " + JSON.stringify(elements.batchQueueStatusPill));
 }
-if (elements.batchQueueClearBtn.textContent !== "Xóa mục lỗi") {
-  throw new Error("Expected Xóa mục lỗi, got " + elements.batchQueueClearBtn.textContent);
+if (elements.batchQueueClearBtn.dataset.tooltip !== "Xóa mục lỗi") {
+  throw new Error("Expected Xóa mục lỗi, got " + elements.batchQueueClearBtn.dataset.tooltip);
 }
 
 // Case 2: 2 completed, 2 failed -> stopped pill + Xóa mục đã xong / lỗi
@@ -509,8 +509,8 @@ ctx._render();
 if (elements.batchQueueStatusPill.textContent !== "Xong một phần" || elements.batchQueueStatusPill.className !== "status-pill stopped") {
   throw new Error("Expected stopped pill, got " + JSON.stringify(elements.batchQueueStatusPill));
 }
-if (elements.batchQueueClearBtn.textContent !== "Xóa mục đã xong / lỗi") {
-  throw new Error("Expected Xóa mục đã xong / lỗi, got " + elements.batchQueueClearBtn.textContent);
+if (elements.batchQueueClearBtn.dataset.tooltip !== "Xóa mục đã xong / lỗi") {
+  throw new Error("Expected Xóa mục đã xong / lỗi, got " + elements.batchQueueClearBtn.dataset.tooltip);
 }
 
 // Case 3: all completed -> completed pill + Xóa mục đã xong
@@ -525,8 +525,8 @@ ctx._render();
 if (elements.batchQueueStatusPill.textContent !== "Hoàn tất" || elements.batchQueueStatusPill.className !== "status-pill completed") {
   throw new Error("Expected completed pill, got " + JSON.stringify(elements.batchQueueStatusPill));
 }
-if (elements.batchQueueClearBtn.textContent !== "Xóa mục đã xong") {
-  throw new Error("Expected Xóa mục đã xong, got " + elements.batchQueueClearBtn.textContent);
+if (elements.batchQueueClearBtn.dataset.tooltip !== "Xóa mục đã xong") {
+  throw new Error("Expected Xóa mục đã xong, got " + elements.batchQueueClearBtn.dataset.tooltip);
 }
 """
     run = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)

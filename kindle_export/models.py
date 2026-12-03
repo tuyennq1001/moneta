@@ -66,6 +66,10 @@ class MergedDocument(BaseModel):
     source_version_id: str = ""
     source_label: str = ""
     source_format: Literal["ocr", "markdown", "epub"] = "ocr"
+    ocr_provider: str = ""
+    ocr_model: str = ""
+    ocr_models: list[str] = Field(default_factory=list)
+    created_at: str = ""
     total_pages: int = 0
     merged_sentence_count: int = 0
     blocks: list[DocumentBlock] = Field(default_factory=list)

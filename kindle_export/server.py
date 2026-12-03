@@ -1551,7 +1551,9 @@ def _blocks_to_preview_chapters(
 
 
 @app.get("/api/books/{book_id}/preview")
-def api_preview_book(book_id: str, mode: str = "auto") -> dict[str, Any]:
+def api_preview_book(
+    book_id: str, mode: str = "auto", translation_id: str = ""
+) -> dict[str, Any]:
     ws = _resolve_book(book_id)
     summary = ws.status_summary()
     pages = [p.name for p in ws.list_pages()]
@@ -1576,6 +1578,7 @@ def api_preview_book(book_id: str, mode: str = "auto") -> dict[str, Any]:
     )
 
     chosen = (mode or "auto").lower().strip()
+    requested_translation_id = translation_id.strip()
     if chosen == "auto":
         language_priority = ("vi", "en", "ja", *LANGUAGE_NAMES.keys())
         for cand in (*dict.fromkeys(language_priority), "original", "images"):
@@ -1591,9 +1594,66 @@ def api_preview_book(book_id: str, mode: str = "auto") -> dict[str, Any]:
     translated_title = ""
     is_partial_preview = False
     processed_pages = summary["page_count"]
+    active_translation_id = ""
+    active_translation_filename = ""
+
+    versioned_doc: TranslatedDocument | None = None
+    if requested_translation_id and chosen in LANGUAGE_NAMES:
+        candidates = [
+            ws.translation_version_document_path(chosen, requested_translation_id),
+            ws.translation_run_document_path(requested_translation_id),
+            ws.translated_doc_path(chosen),
+        ]
+        for candidate_path in candidates:
+            if not candidate_path.is_file():
+                continue
+            try:
+                loaded = TranslatedDocument.model_validate(
+                    json.loads(candidate_path.read_text(encoding="utf-8"))
+                )
+            except Exception:
+                continue
+            if (
+                loaded.target_language.lower() == chosen.lower()
+                and (
+                    candidate_path != ws.translated_doc_path(chosen)
+                    or loaded.translation_id == requested_translation_id
+                )
+            ):
+                versioned_doc = loaded
+                break
+        if versioned_doc is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Không tìm thấy dữ liệu đọc thử cho phiên bản dịch đã chọn.",
+            )
+        if chosen not in available_modes:
+            available_modes.append(chosen)
 
     translated = translated_data.get(chosen)
-    if translated and translated[0]:
+    if versioned_doc is not None:
+        if versioned_doc.source_book_title.strip() == summary["title"].strip():
+            translated_title = versioned_doc.translated_title.strip()
+        if translated_title:
+            display_title = translated_title
+        chapters = _blocks_to_preview_chapters(
+            ws.book_id,
+            versioned_doc.blocks,
+            display_title,
+            summary["author"],
+            toc_ctx,
+            use_source_toc=True,
+            source_title=summary["title"],
+            preferred_frontmatter_title=translated_title,
+        )
+        processed_pages = summary["page_count"]
+        is_partial_preview = False
+        active_translation_id = versioned_doc.translation_id or requested_translation_id
+        for entry in summary["editions"].get(chosen, {}).get("history", []):
+            if entry.get("translation_id") == active_translation_id and entry.get("filename"):
+                active_translation_filename = str(entry["filename"])
+                break
+    elif translated and translated[0]:
         translated_path = ws.translated_doc_path(chosen)
         if translated_path.is_file():
             try:
@@ -1605,6 +1665,8 @@ def api_preview_book(book_id: str, mode: str = "auto") -> dict[str, Any]:
                     and translated_doc.source_book_title.strip() == summary["title"].strip()
                 ):
                     translated_title = translated_doc.translated_title.strip()
+                if translated_doc.target_language.lower() == chosen.lower():
+                    active_translation_id = translated_doc.translation_id
             except Exception:
                 translated_title = ""
         if translated_title:
@@ -1653,6 +1715,8 @@ def api_preview_book(book_id: str, mode: str = "auto") -> dict[str, Any]:
         "pages": pages,
         "available_modes": available_modes,
         "active_mode": chosen,
+        "active_translation_id": active_translation_id,
+        "active_translation_filename": active_translation_filename,
         "is_partial_preview": is_partial_preview,
         "processed_pages": processed_pages,
         "editions": summary["editions"],
@@ -1795,22 +1859,21 @@ def api_process_and_export(book_id: str, req: ProcessExportRequest) -> dict[str,
                 out_t = ocr_out_snapshot + int(ev.get("output_tokens", 0))
                 progress_cb({**ev, "input_tokens": in_t, "output_tokens": out_t})
 
-            run_translation_pipeline(
+            translation_id = uuid.uuid4().hex[:12]
+            translated = run_translation_pipeline(
                 workspace=ws,
                 settings=settings,
                 target_lang=req.target_lang,
                 provider_override=req.provider,
                 model_override=req.translate_model or None,
+                translation_id=translation_id,
                 force=req.force_translate,
                 stop_event=rec.stop_event,
                 progress_cb=_tr_cb,
             )
             progress_cb({"phase": "building", "message": "Đang đóng gói file .EPUB bản dịch..."})
-            final_epub = build_epub_file(
-                workspace=ws,
-                mode="translated",
-                target_lang=req.target_lang,
-            )
+            file_name = _publish_translation_version(ws, translated)
+            final_epub = ws.exports_dir / file_name
 
         return {
             "output_epub": final_epub.name,

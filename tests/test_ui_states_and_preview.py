@@ -807,3 +807,440 @@ if (elements.floatingJobBar.hidden !== true || bodyClasses.has("has-floating-job
     res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr or res.stdout
 
+
+def test_original_ocr_model_and_translation_history_preview(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import os
+
+    import kindle_export.config as cfg
+    import kindle_export.server as srv
+    from kindle_export.epub_builder import build_epub_file
+    from kindle_export.ocr_pipeline import merge_pages_into_document
+
+    books_tmp = tmp_path / "books"
+    books_tmp.mkdir()
+    monkeypatch.setattr(cfg, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr(srv, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr("kindle_export.storage.BOOKS_DIR", books_tmp)
+
+    ws = BookWorkspace(books_tmp / "asin-hist0001")
+    ws.ensure_dirs()
+    save_cover_image(ws, _make_img("COVER"))
+    meta = ws.load_metadata()
+    meta.title = "テスト書籍"
+    meta.author = "著者"
+    meta.capture_complete = True
+    meta.capture_start_verified = True
+    ws.save_metadata(meta)
+
+    p1 = ws.pages_dir / "page_0001.png"
+    p2 = ws.pages_dir / "page_0002.png"
+    p1.write_bytes(_make_img("P1"))
+    p2.write_bytes(_make_img("P2"))
+    atomic_write_json(
+        ws.ocr_cache_path(p1),
+        CachedPageOCR(
+            page_name=p1.name,
+            detected_language="ja",
+            provider="gemini_sub",
+            model="gemini-4-hydrogen-low",
+            blocks=[OCRBlock(type="heading", level=1, text="第一章"), OCRBlock(type="paragraph", text="本文1。")],
+        ).model_dump(),
+    )
+    atomic_write_json(
+        ws.ocr_cache_path(p2),
+        CachedPageOCR(
+            page_name=p2.name,
+            detected_language="ja",
+            provider="gemini_sub",
+            model="gemini-4-hydrogen-low",
+            blocks=[OCRBlock(type="paragraph", text="本文2。")],
+        ).model_dump(),
+    )
+
+    merged = merge_pages_into_document(ws)
+    assert merged.ocr_provider == "gemini_sub"
+    assert merged.ocr_model == "gemini-4-hydrogen-low"
+    assert merged.ocr_models == ["gemini-4-hydrogen-low"]
+
+    orig_epub = build_epub_file(workspace=ws, mode="original")
+    manifest = json.loads(orig_epub.with_suffix(".json").read_text(encoding="utf-8"))
+    assert manifest["ocr_model"] == "gemini-4-hydrogen-low"
+    assert manifest["source_label"] == "OCR"
+
+    source_info = ws.save_source_version(
+        merged,
+        "epub",
+        f"Bản gốc EPUB · {orig_epub.name}",
+        is_complete=True,
+        artifact_filename=orig_epub.name,
+        artifact_updated_at=orig_epub.stat().st_mtime,
+    )
+    src_fp = document_fingerprint(merged.blocks)
+
+    doc_v1 = TranslatedDocument(
+        book_id=ws.book_id,
+        source_language="ja",
+        target_language="vi",
+        translated_title="Sách thử bản 1",
+        source_book_title=meta.title,
+        provider="gemini_sub",
+        model="gemini-4-hydrogen-low",
+        translation_id="trv1aaaa1111",
+        translation_style="natural",
+        resolved_translation_style="natural",
+        translation_style_name="Tự nhiên",
+        created_at="2026-12-03T07:00:00+00:00",
+        source_fingerprint=src_fp,
+        source_version_id=source_info["source_version_id"],
+        source_format="epub",
+        blocks=[
+            DocumentBlock(id="b00001", type="heading", level=1, text="Chương 1"),
+            DocumentBlock(id="b00002", type="paragraph", text="Nội dung bản dịch thứ nhất."),
+        ],
+    )
+    atomic_write_json(ws.translation_run_document_path(doc_v1.translation_id), doc_v1.model_dump())
+    file_v1 = srv._publish_translation_version(ws, doc_v1)
+
+    doc_v2 = TranslatedDocument(
+        book_id=ws.book_id,
+        source_language="ja",
+        target_language="vi",
+        translated_title="Sách thử bản 2",
+        source_book_title=meta.title,
+        provider="chatgpt_sub",
+        model="gpt-6-luna",
+        translation_id="trv2bbbb2222",
+        translation_style="auto",
+        resolved_translation_style="guide",
+        translation_style_name="Giáo trình / hướng dẫn",
+        created_at="2026-12-03T08:00:00+00:00",
+        source_fingerprint=src_fp,
+        source_version_id=source_info["source_version_id"],
+        source_format="epub",
+        blocks=[
+            DocumentBlock(id="b00001", type="heading", level=1, text="Chương 1"),
+            DocumentBlock(id="b00002", type="paragraph", text="Nội dung bản dịch thứ hai."),
+        ],
+    )
+    atomic_write_json(ws.translation_run_document_path(doc_v2.translation_id), doc_v2.model_dump())
+    file_v2 = srv._publish_translation_version(ws, doc_v2)
+
+    # Make v1's mtime artificially newer than v2's mtime to confirm status_summary
+    # never drops history entries when is_current matches after an earlier file.
+    now = time.time()
+    os.utime(ws.exports_dir / file_v2, (now - 60, now - 60))
+    os.utime(ws.exports_dir / file_v1, (now, now))
+
+    summary = ws.status_summary()
+    orig_edition = summary["editions"]["original"]
+    assert orig_edition["ready"] is True
+    assert orig_edition["model"] == "gemini-4-hydrogen-low"
+    assert orig_edition["source_label"] == "OCR"
+    assert orig_edition["updated_at"]
+
+    vi_history = summary["editions"]["vi"]["history"]
+    assert len(vi_history) == 2
+    assert [entry["translation_id"] for entry in vi_history] == ["trv2bbbb2222", "trv1aaaa1111"]
+    assert vi_history[0]["model"] == "gpt-6-luna"
+    assert vi_history[0]["style_name"] == "Giáo trình / hướng dẫn"
+    assert vi_history[1]["model"] == "gemini-4-hydrogen-low"
+    assert vi_history[1]["style_name"] == "Tự nhiên"
+
+    client = TestClient(app)
+    p_v1 = client.get(f"/api/books/{ws.book_id}/preview?mode=vi&translation_id=trv1aaaa1111")
+    assert p_v1.status_code == 200
+    assert p_v1.json()["title"] == "Sách thử bản 1"
+    assert p_v1.json()["active_translation_id"] == "trv1aaaa1111"
+    assert p_v1.json()["active_translation_filename"] == file_v1
+    chapter_text = " ".join(b.get("text", "") for b in p_v1.json()["chapters"][0]["blocks"])
+    assert "Nội dung bản dịch thứ nhất" in chapter_text
+
+    p_v2 = client.get(f"/api/books/{ws.book_id}/preview?mode=vi&translation_id=trv2bbbb2222")
+    assert p_v2.status_code == 200
+    assert p_v2.json()["title"] == "Sách thử bản 2"
+    assert p_v2.json()["active_translation_id"] == "trv2bbbb2222"
+    assert p_v2.json()["active_translation_filename"] == file_v2
+    chapter_text_v2 = " ".join(b.get("text", "") for b in p_v2.json()["chapters"][0]["blocks"])
+    assert "Nội dung bản dịch thứ hai" in chapter_text_v2
+
+    p_missing = client.get(f"/api/books/{ws.book_id}/preview?mode=vi&translation_id=does-not-exist")
+    assert p_missing.status_code == 404
+
+
+def test_ui_editions_matrix_renders_subtables_and_collapses() -> None:
+    import subprocess
+
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync("kindle_export/static/app.js", "utf8");
+
+function sliceBetween(startMarker, endMarker) {
+  const s = src.indexOf(startMarker);
+  const e = src.indexOf(endMarker, s);
+  if (s < 0 || e < 0) throw new Error("Missing marker: " + startMarker + " .. " + endMarker);
+  return src.slice(s, e);
+}
+
+const iconConstants = sliceBetween("const APP_ICONS =", "function hydrateIconButtons(");
+const langConstants = sliceBetween("const LANG_META =", "const SOURCE_VERSION_DATE_FORMATTER");
+const dateFormatters = sliceBetween("const SOURCE_VERSION_DATE_FORMATTER =", "// Reader state");
+const styleHelper = sliceBetween("function getStyleDisplayName(", "function populateStyleSelect(");
+const matrixBlock = sliceBetween("const openEditionHistoryKeys =", "async function triggerProcessEdition(");
+
+function makeButtonList(selector, html) {
+  if (selector === "[data-history-collapse]") {
+    const matches = [...html.matchAll(/data-history-collapse="([^"]+)"/g)];
+    return matches.map((m) => ({
+      dataset: { historyCollapse: m[1] },
+      _listeners: {},
+      addEventListener(ev, fn) { this._listeners[ev] = fn; },
+      click() { this._listeners.click?.(); }
+    }));
+  }
+  if (selector === ".ed-preview-btn") {
+    const matches = [...html.matchAll(/<button[^>]*class="[^"]*ed-preview-btn[^"]*"[^>]*>/g)];
+    return matches.map((m) => {
+      const tag = m[0];
+      const rmode = (tag.match(/data-rmode="([^"]*)"/) || [])[1] || "";
+      const translationId = (tag.match(/data-translation-id="([^"]*)"/) || [])[1] || "";
+      return {
+        dataset: { rmode, translationId },
+        _listeners: {},
+        addEventListener(ev, fn) { this._listeners[ev] = fn; },
+        click() { this._listeners.click?.(); }
+      };
+    });
+  }
+  return [];
+}
+
+const editionsEl = {
+  innerHTML: "",
+  scrollLeft: 0,
+  querySelectorAll(sel) { return makeButtonList(sel, this.innerHTML); },
+  querySelector() { return null; }
+};
+
+const openedReaders = [];
+const ctx = {
+  $: (id) => {
+    if (id === "editionsMatrix") return editionsEl;
+    if (id === "detailProviderSelect") return { value: "chatgpt_sub", disabled: false };
+    return null;
+  },
+  document: {
+    addEventListener() {},
+    querySelectorAll: (sel) => makeButtonList(sel, editionsEl.innerHTML),
+  },
+  window: { addEventListener() {}, setTimeout() { return 1; }, clearTimeout() {} },
+  requestAnimationFrame: () => {},
+  escapeHtml: (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+  isProviderReady: () => true,
+  settingsData: null,
+  getAllStyles: () => [],
+  translationStylesCatalog: [],
+  translationPanelState: null,
+  sourceVersionSelections: new Map(),
+  openReader: (rmode, translationId) => openedReaders.push({ rmode, translationId }),
+};
+
+vm.runInNewContext(
+  [iconConstants, langConstants, dateFormatters, styleHelper, matrixBlock, "this._render = renderEditionsMatrix;"].join("\\n"),
+  ctx
+);
+
+const book = {
+  book_id: "b1",
+  title: "Book 1",
+  source_lang: "ja",
+  source_type: "autopilot",
+  capture_state: "complete",
+  page_count: 10,
+  ocr_done_count: 10,
+  exports: [],
+  translation_runs: [],
+  source_versions: [
+    {
+      source_version_id: "epub-1111",
+      source_format: "epub",
+      label: "Bản gốc EPUB · book_original-ja.epub",
+      language: "ja",
+      is_complete: true,
+      is_current: true,
+      artifact_filename: "book_original-ja.epub",
+      artifact_updated_at: 1796284411,
+    }
+  ],
+  editions: {
+    original: {
+      ready: true,
+      filename: "book_original-ja.epub",
+      size_kb: 500.1,
+      source_label: "OCR",
+      model: "gemini-4-hydrogen-low",
+      updated_at: "2026-12-03T07:53:32Z",
+    },
+    vi: {
+      ready: true,
+      filename: "book_vi_tr1.epub",
+      size_kb: 600.2,
+      source_version_id: "epub-1111",
+      history: [
+        {
+          translation_id: "tr1",
+          filename: "book_vi_tr1.epub",
+          model: "gpt-6-luna",
+          style: "guide",
+          style_name: "Giáo trình / hướng dẫn",
+          source_version_label: "Bản gốc EPUB · book_original-ja.epub",
+          updated_at: "2026-12-03T08:14:30Z",
+          can_preview: true,
+        }
+      ],
+    },
+    en: { ready: false, filename: "", size_kb: 0 },
+    ja: { ready: false, filename: "", size_kb: 0 },
+  },
+};
+
+ctx._render(book, false);
+const html = editionsEl.innerHTML;
+
+// Both Bản gốc and Tiếng Việt sub-tables render automatically by default (even with 1 entry)
+if (html.includes("undefined")) {
+  throw new Error("Rendered editions matrix must not contain 'undefined': " + html);
+}
+if (!html.includes("Model OCR") || !html.includes("gemini-4-hydrogen-low")) {
+  throw new Error("Original sub-table missing OCR model: " + html);
+}
+if (!html.includes("Nguồn dịch") || !html.includes("gpt-6-luna") || !html.includes("Giáo trình / hướng dẫn")) {
+  throw new Error("Translated sub-table missing model/style: " + html);
+}
+if (html.includes("Lưu .EPUB")) {
+  throw new Error("Main row should not duplicate Lưu .EPUB when sub-table is shown");
+}
+
+// Clicking preview in sub-table passes translationId
+const previewBtns = makeButtonList(".ed-preview-btn", html);
+if (previewBtns.length !== 2) {
+  throw new Error("Expected 2 preview buttons (1 original + 1 vi), got " + previewBtns.length);
+}
+// Bind real listeners from document/editionsEl mocks and re-render:
+const trackedButtons = [];
+const trackedCollapseButtons = [];
+editionsEl.querySelectorAll = (sel) => {
+  const list = makeButtonList(sel, editionsEl.innerHTML);
+  if (sel === "[data-history-collapse]") trackedCollapseButtons.push(...list);
+  return list;
+};
+ctx.document.querySelectorAll = (sel) => {
+  const list = makeButtonList(sel, editionsEl.innerHTML);
+  if (sel === ".ed-preview-btn") trackedButtons.push(...list);
+  return list;
+};
+ctx._render(book, false);
+trackedButtons[1].click();
+if (openedReaders.length !== 1 || openedReaders[0].rmode !== "vi" || openedReaders[0].translationId !== "tr1") {
+  throw new Error("Preview click did not pass translationId: " + JSON.stringify(openedReaders));
+}
+
+// Collapsing translation-vi hides the sub-table, and clicking expand brings it back
+const viCollapseBtn = trackedCollapseButtons.find((btn) => btn.dataset.historyCollapse === "translation-vi");
+if (!viCollapseBtn) throw new Error("Missing translation-vi collapse button");
+viCollapseBtn.click();
+if (editionsEl.innerHTML.includes("Giáo trình / hướng dẫn")) {
+  throw new Error("Sub-table should hide after clicking collapse toggle");
+}
+const viExpandBtn = trackedCollapseButtons.findLast((btn) => btn.dataset.historyCollapse === "translation-vi");
+if (!viExpandBtn) throw new Error("Missing translation-vi expand button");
+viExpandBtn.click();
+if (!editionsEl.innerHTML.includes("Giáo trình / hướng dẫn")) {
+  throw new Error("Sub-table should expand back after clicking expand toggle");
+}
+"""
+    res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr or res.stdout
+
+
+def test_app_icon_buttons_and_global_tooltip() -> None:
+    import re
+    import subprocess
+
+    html = Path("kindle_export/static/index.html").read_text(encoding="utf-8")
+    assert 'id="appTooltip"' in html
+
+    # Every [data-icon] button in index.html must define a non-empty data-tooltip and exist in APP_ICONS.
+    icon_refs = re.findall(r'data-icon="([^"]+)"', html)
+    assert len(icon_refs) >= 35
+    for m in re.finditer(r'<[^>]+data-icon="([^"]+)"[^>]*>', html):
+        tag = m.group(0)
+        assert 'data-tooltip="' in tag, f"Missing data-tooltip on {tag}"
+
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync("kindle_export/static/app.js", "utf8");
+
+function sliceBetween(startMarker, endMarker) {
+  const s = src.indexOf(startMarker);
+  const e = src.indexOf(endMarker, s);
+  if (s < 0 || e < 0) throw new Error("Missing marker: " + startMarker + " .. " + endMarker);
+  return src.slice(s, e);
+}
+
+const iconHelpers = sliceBetween("const APP_ICONS =", "function applyAppTheme(");
+const tipEl = {
+  id: "appTooltip",
+  hidden: true,
+  textContent: "",
+  style: {},
+  getBoundingClientRect: () => ({ width: 100, height: 26 }),
+};
+const btnEl = {
+  dataset: { icon: "home", tooltip: "Home" },
+  innerHTML: "",
+  attrs: {},
+  setAttribute(k, v) { this.attrs[k] = v; },
+  getAttribute(k) { return this.attrs[k] || ""; },
+  removeAttribute(k) { delete this.attrs[k]; },
+  getBoundingClientRect: () => ({ left: 12, top: 20, right: 46, bottom: 54, width: 34, height: 34 }),
+};
+const ctx = {
+  $: (id) => (id === "appTooltip" ? tipEl : null),
+  document: {
+    querySelectorAll: () => [btnEl],
+    addEventListener() {},
+  },
+  window: { innerWidth: 1200, addEventListener() {} },
+};
+vm.runInNewContext(
+  iconHelpers + "; this._APP_ICONS = APP_ICONS; this._hydrate = hydrateIconButtons; this._show = showGlobalTooltip; this._hide = hideGlobalTooltip;",
+  ctx
+);
+
+const missingIcons = """ + repr(sorted(set(icon_refs))) + """.filter((name) => !ctx._APP_ICONS[name]);
+if (missingIcons.length) {
+  throw new Error("Missing APP_ICONS entries: " + missingIcons.join(", "));
+}
+ctx._hydrate(ctx.document);
+if (!btnEl.innerHTML.includes("<svg") || btnEl.attrs["aria-label"] !== "Home") {
+  throw new Error("hydrateIconButtons failed: " + JSON.stringify(btnEl));
+}
+ctx._show(btnEl);
+if (tipEl.hidden !== false || tipEl.textContent !== "Home") {
+  throw new Error("Tooltip should show Home: " + JSON.stringify(tipEl));
+}
+if (parseInt(tipEl.style.top, 10) < 54 || parseInt(tipEl.style.left, 10) < 8) {
+  throw new Error("Tooltip should flip below top edge and clamp left: " + JSON.stringify(tipEl.style));
+}
+ctx._hide();
+if (tipEl.hidden !== true) {
+  throw new Error("Tooltip should hide");
+}
+"""
+    res = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr or res.stdout
+
+
