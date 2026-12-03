@@ -102,6 +102,25 @@ _FRONTMATTER_SECTION_LABELS = {
     "序",
 }
 
+_FRONTMATTER_NOTICE_LABELS = _FRONTMATTER_SECTION_LABELS | {
+    "お断り",
+    "おことわり",
+    "凡例",
+    "ご注意",
+    "注意書き",
+    "disclaimer",
+}
+
+_BODY_TOC_LABELS = {
+    "本文",
+    "本編",
+    "ほんぶん",
+    "maintext",
+    "body",
+}
+
+_PURE_INT_HEADING_RE = re.compile(r"^[0-9０-９]{1,3}$")
+
 
 def _compact_norm(text: str) -> str:
     nfkc = unicodedata.normalize("NFKC", text or "").strip().lower()
@@ -379,6 +398,7 @@ def load_book_toc_context(workspace: BookWorkspace) -> dict[str, Any]:
     pub_title = ""
     pub_author = ""
     publisher_toc: list[dict[str, Any]] = []
+    pub_last_position: int | None = None
     pub_meta_path = workspace.cache_dir / "publisher_meta.json"
     if pub_meta_path.is_file():
         try:
@@ -388,6 +408,12 @@ def load_book_toc_context(workspace: BookWorkspace) -> dict[str, Any]:
             raw_toc = pub_meta.get("toc")
             if isinstance(raw_toc, list):
                 publisher_toc = raw_toc
+            try:
+                raw_last = int(pub_meta.get("last_position"))
+                if raw_last > 0:
+                    pub_last_position = raw_last
+            except (TypeError, ValueError):
+                pub_last_position = None
         except Exception:
             pass
 
@@ -406,6 +432,7 @@ def load_book_toc_context(workspace: BookWorkspace) -> dict[str, Any]:
         "pub_author": pub_author,
         "publisher_toc": publisher_toc,
         "source_blocks": source_blocks,
+        "pub_last_position": pub_last_position,
     }
 
 
@@ -805,6 +832,131 @@ def _group_frontmatter_cleanly(
     return result
 
 
+def _detect_standalone_numeric_section_indices(
+    blocks: list[DocumentBlock],
+    src_by_id: dict[str, DocumentBlock],
+    split_levels: set[int],
+    toc_pages: set[str],
+    title_candidates: list[str],
+    author_candidates: list[str],
+) -> tuple[set[int], int | None]:
+    """Detect sequential standalone integer headings (e.g. '2', '3', ..., '11') in novels
+    that lack named chapter headings."""
+    body_named_headings = 0
+    for blk in blocks:
+        if blk.type != "heading":
+            continue
+        txt = blk.text.strip()
+        src_txt = src_by_id[blk.id].text.strip() if blk.id in src_by_id else txt
+        if not txt or is_noise_heading(txt) or is_noise_heading(src_txt):
+            continue
+        if toc_pages and blk.source_pages and all(p in toc_pages for p in blk.source_pages):
+            continue
+        if (
+            _matches_any_meta(txt, title_candidates + author_candidates)
+            or _matches_any_meta(src_txt, title_candidates + author_candidates)
+            or is_printed_toc_heading(txt)
+            or is_printed_toc_heading(src_txt)
+            or _compact_norm(txt) in _FRONTMATTER_NOTICE_LABELS
+            or _compact_norm(src_txt) in _FRONTMATTER_NOTICE_LABELS
+        ):
+            continue
+        if blk.level in split_levels or _is_explicit_chapter_heading(txt) or _is_explicit_chapter_heading(src_txt):
+            body_named_headings += 1
+            if body_named_headings >= 2:
+                return set(), None
+
+    candidates: list[tuple[int, int]] = []
+    for idx, blk in enumerate(blocks):
+        if blk.type != "heading" or blk.level not in split_levels:
+            continue
+        if toc_pages and blk.source_pages and all(p in toc_pages for p in blk.source_pages):
+            continue
+        if idx + 1 < len(blocks) and blocks[idx + 1].type == "heading":
+            continue
+        raw = unicodedata.normalize(
+            "NFKC", src_by_id[blk.id].text if blk.id in src_by_id else blk.text
+        ).strip()
+        if not _PURE_INT_HEADING_RE.fullmatch(raw):
+            continue
+        val = int(raw)
+        if not 1 <= val <= 200:
+            continue
+        if candidates:
+            prev_idx, prev_val = candidates[-1]
+            if val <= prev_val:
+                continue
+            if not any(b.type != "heading" for b in blocks[prev_idx + 1 : idx]):
+                continue
+        candidates.append((idx, val))
+
+    if len(candidates) < 3:
+        return set(), None
+    return {idx for idx, _ in candidates}, candidates[0][1]
+
+
+def _find_publisher_body_start(
+    blocks: list[DocumentBlock],
+    src_by_id: dict[str, DocumentBlock],
+    publisher_toc: list[dict[str, Any]] | None,
+    pub_last_position: int | None,
+    first_numeric_val: int | None,
+    first_numeric_idx: int | None,
+    toc_pages: set[str],
+) -> tuple[int, str] | None:
+    """Locate the main-body start from a publisher TOC entry like '本文' when no
+    chapter list exists, preventing frontmatter notices ('お断り') from absorbing the book."""
+    if not publisher_toc or not blocks:
+        return None
+    body_entry = next(
+        (
+            entry
+            for entry in _flatten_publisher_toc(publisher_toc)
+            if _compact_norm(str(entry.get("label") or "")) in _BODY_TOC_LABELS
+            and _publisher_toc_position(entry) is not None
+        ),
+        None,
+    )
+    if body_entry is None:
+        return None
+    body_pos = _publisher_toc_position(body_entry)
+    assert body_pos is not None
+    offsets, total_chars = _block_text_offsets(blocks, src_by_id)
+    if total_chars <= 0:
+        return None
+    scale = (total_chars / pub_last_position) if pub_last_position and pub_last_position > 0 else 1.0
+    if not 0.25 <= scale <= 4.0:
+        return None
+    expected_offset = body_pos * scale
+    if expected_offset >= total_chars * 0.35:
+        return None
+
+    limit = first_numeric_idx if first_numeric_idx is not None else len(blocks)
+    tolerance = max(300, int(total_chars * 0.03))
+    scored: list[tuple[float, int]] = []
+    for idx in range(1, limit):
+        blk = blocks[idx]
+        if blk.type == "illustration":
+            continue
+        if toc_pages and blk.source_pages and all(p in toc_pages for p in blk.source_pages):
+            continue
+        dist = abs(offsets[idx] - expected_offset)
+        if dist > tolerance:
+            continue
+        prev_pages = blocks[idx - 1].source_pages
+        is_page_start = bool(
+            blk.source_pages and prev_pages and blk.source_pages[0] != prev_pages[-1]
+        )
+        # Prefer the first block of a new page when offsets are very close
+        scored.append((dist - (15.0 if is_page_start else 0.0), idx))
+
+    if not scored:
+        return None
+    _, best_idx = min(scored)
+    title = "1" if first_numeric_val is not None and first_numeric_val >= 2 else str(body_entry.get("label") or "本文").strip()
+    return best_idx, title
+
+
 def group_blocks_into_chapters(
     blocks: list[DocumentBlock],
     lang_code: str = "vi",
@@ -815,6 +967,7 @@ def group_blocks_into_chapters(
     publisher_toc: list[dict[str, Any]] | None = None,
     source_blocks: list[DocumentBlock] | None = None,
     preferred_frontmatter_title: str = "",
+    pub_last_position: int | None = None,
 ) -> list[tuple[str, list[DocumentBlock]]]:
     """Group DocumentBlocks into clean logical chapters for both EPUB TOC and Reader UI.
 
@@ -858,6 +1011,24 @@ def group_blocks_into_chapters(
         for b in blocks
     )
     split_levels = {1} if has_meaningful_h1 else {1, 2}
+    numeric_section_indices, first_numeric_val = _detect_standalone_numeric_section_indices(
+        blocks=blocks,
+        src_by_id=src_by_id,
+        split_levels=split_levels,
+        toc_pages=toc_pages,
+        title_candidates=title_candidates,
+        author_candidates=author_candidates,
+    )
+    first_numeric_idx = min(numeric_section_indices) if numeric_section_indices else None
+    body_split = _find_publisher_body_start(
+        blocks=blocks,
+        src_by_id=src_by_id,
+        publisher_toc=publisher_toc,
+        pub_last_position=pub_last_position,
+        first_numeric_val=first_numeric_val,
+        first_numeric_idx=first_numeric_idx,
+        toc_pages=toc_pages,
+    )
 
     raw_chapters: list[tuple[str, list[DocumentBlock]]] = []
     cur_title = fallback_title or DEFAULT_INTRO_TITLES.get(lang_code, "Book")
@@ -867,6 +1038,14 @@ def group_blocks_into_chapters(
 
     i = 0
     while i < len(blocks):
+        if body_split is not None and i == body_split[0] and blocks[i].type != "heading":
+            if cur_blocks:
+                raw_chapters.append((cur_title, cur_blocks))
+            cur_title = body_split[1]
+            cur_blocks = [blocks[i]]
+            started_real_chapter = True
+            i += 1
+            continue
         blk = blocks[i]
         if blk.type == "heading" and blk.text.strip():
             txt = blk.text.strip()
@@ -886,6 +1065,15 @@ def group_blocks_into_chapters(
             )
             if in_toc:
                 cur_blocks.append(blk)
+                i += 1
+                continue
+
+            if i in numeric_section_indices:
+                if cur_blocks:
+                    raw_chapters.append((cur_title, cur_blocks))
+                cur_title = txt
+                cur_blocks = [blk]
+                started_real_chapter = True
                 i += 1
                 continue
 

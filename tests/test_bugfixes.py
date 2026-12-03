@@ -689,3 +689,91 @@ def test_settings_save_keeps_modal_open_and_css_controls_aligned():
     assert 'setSettingsSaveStatus("✅ Đã lưu cài đặt")' in save_block
     assert "syncDraftDefaultStyleSelect();" in save_block
 
+
+def test_sparse_credit_page_does_not_merge_into_next_chapter(tmp_path):
+    from PIL import Image
+
+    from kindle_export.models import CachedPageOCR, OCRBlock
+    from kindle_export.ocr_pipeline import merge_pages_into_document, should_merge_paragraphs
+    from kindle_export.storage import BookWorkspace, atomic_write_json
+
+    assert should_merge_paragraphs("底本装画　loundraw", "先生、頭がおかしくなっちゃったので。", "ja") is False
+
+    ws = BookWorkspace(tmp_path / "book")
+    ws.ensure_dirs()
+    for idx, blocks in [
+        (1, [OCRBlock(type="paragraph", text="底本装丁　bookwall"), OCRBlock(type="paragraph", text="底本装画　loundraw")]),
+        (2, [OCRBlock(type="paragraph", text="先生、頭がおかしくなっちゃったので、今日の体育を休ませてください。")]),
+    ]:
+        p = ws.pages_dir / f"page_{idx:04d}.png"
+        Image.new("RGB", (400, 600), "white").save(p)
+        atomic_write_json(
+            ws.ocr_cache_path(p),
+            CachedPageOCR(page_name=p.name, detected_language="ja", blocks=blocks).model_dump(),
+        )
+
+    doc = merge_pages_into_document(ws)
+    assert [b.text for b in doc.blocks] == [
+        "底本装丁　bookwall",
+        "底本装画　loundraw",
+        "先生、頭がおかしくなっちゃったので、今日の体育を休ませてください。",
+    ]
+
+
+def test_numeric_novel_sections_split_separately_from_frontmatter_disclaimer():
+    blocks = [
+        _p(0, "また、同じ夢を見ていた").model_copy(update={"source_pages": ["page_0002.png"]}),
+        _p(1, "住野よる").model_copy(update={"source_pages": ["page_0002.png"]}),
+        _h(2, "お断り", lvl=2, page="page_0003.png"),
+        _p(3, "電子書籍化に関するお断り文です。").model_copy(update={"source_pages": ["page_0003.png"]}),
+        _p(4, "底本装画　loundraw").model_copy(update={"source_pages": ["page_0004.png"]}),
+        _p(5, "先生、頭がおかしくなっちゃったので。" * 8).model_copy(update={"source_pages": ["page_0005.png"]}),
+        _h(6, "2", lvl=1, page="page_0023.png"),
+        _p(7, "二番目の章の本文。" * 8).model_copy(update={"source_pages": ["page_0023.png"]}),
+        _h(8, "3", lvl=1, page="page_0032.png"),
+        _p(9, "三番目の章の本文。" * 8).model_copy(update={"source_pages": ["page_0032.png"]}),
+        _h(10, "4", lvl=1, page="page_0050.png"),
+        _p(11, "四番目の章の本文。" * 8).model_copy(update={"source_pages": ["page_0050.png"]}),
+    ]
+    offsets = [0]
+    for blk in blocks[:-1]:
+        offsets.append(offsets[-1] + len(blk.text))
+    last_pos = offsets[-1] + len(blocks[-1].text)
+    publisher_toc = [
+        {"label": "表紙", "tocPositionId": 0},
+        {"label": "本文", "tocPositionId": offsets[5] + 5},
+        {"label": "奥付", "tocPositionId": last_pos},
+    ]
+
+    chapters = group_blocks_into_chapters(
+        blocks,
+        fallback_title="また、同じ夢を見ていた",
+        book_title="また、同じ夢を見ていた",
+        pub_title="また、同じ夢を見ていた",
+        publisher_toc=publisher_toc,
+        pub_last_position=last_pos,
+    )
+    assert [title for title, _ in chapters] == ["また、同じ夢を見ていた", "お断り", "1", "2", "3", "4"]
+    assert len(chapters[1][1]) == 3  # お断り + disclaimer + credit only, not the novel!
+
+
+def test_translation_advanced_ui_spacing_and_focus_rings():
+    from pathlib import Path
+    import re
+
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "kindle_export" / "static" / "index.html").read_text(encoding="utf-8")
+    css = (root / "kindle_export" / "static" / "styles.css").read_text(encoding="utf-8")
+
+    # Home "Phong cách" select must use explicit wrapper + label[for] so label-to-control
+    # gap separates the label from the 2px focus outline + 2px offset.
+    assert '<div class="auto-translation-style-field">' in html
+    assert '<label for="autoTranslationStyle">Phong cách</label>' in html
+    assert not re.search(r"<label>\s*Phong cách\s*<select id=\"autoTranslationStyle\"", html)
+    assert ".auto-translation-advanced { margin-top: 12px; }" in css
+    assert ".auto-translation-model-field, .auto-translation-style-field, .translation-model-field { display: grid; gap: 8px; }" in css
+    assert ".translation-advanced-options { display: grid; gap: 14px; margin-top: 12px; }" in css
+    assert ".translation-panel-fields > .translation-advanced-check { margin-top: calc(1.35em + 8px); min-height: 36px; line-height: 1.35; }" in css
+    assert "textarea:focus-visible" in css
+
+
