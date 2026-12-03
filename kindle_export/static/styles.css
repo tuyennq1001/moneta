@@ -787,10 +787,13 @@ body {
 .edition-history-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
 .edition-history-list { display: grid; gap: 6px; }
 .edition-history-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 8px 0; border-top: 1px solid var(--border); font-size: 12.5px; }
-.translation-advanced-toggle, .translation-advanced-check { display: flex; align-items: center; gap: 8px; width: fit-content; cursor: pointer; white-space: nowrap; }
+.auto-translation-advanced { margin-top: 12px; }
+.translate-lang-panel > .muted-text { margin-top: 6px; margin-bottom: 0; }
+.translation-advanced-toggle, .translation-advanced-check { display: flex; align-items: center; gap: 8px; width: fit-content; cursor: pointer; white-space: nowrap; margin-bottom: 0; }
 .translation-advanced-toggle { color: var(--muted); font-size: 12.5px; font-weight: 600; }
 .translation-advanced-toggle input, .translation-advanced-check input { accent-color: var(--primary); }
-.auto-translation-model-field, .translation-model-field { display: grid; gap: 5px; }
+.auto-translation-model-field, .auto-translation-style-field, .translation-model-field { display: grid; gap: 8px; }
+.auto-translation-model-field > label, .auto-translation-style-field > label, .translation-model-field > label { margin-bottom: 0; line-height: 1.35; }
 .auto-translation-model-footer, .translation-model-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .auto-translation-model-field small, .translation-model-field small { color: var(--muted); font-size: 11px; }
 .translation-panel { padding: 14px 16px; background: var(--surface-subtle); border-bottom: 1px solid var(--border); display: grid; gap: 12px; }
@@ -798,10 +801,9 @@ body {
 .translation-panel-head p { margin: 3px 0 0; font-size: 12px; }
 .translation-panel-fields { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr) minmax(190px, auto); align-items: start; gap: 12px; }
 .translation-panel-fields label:not(.translation-advanced-check),
-.translation-advanced-options .translation-notes-field,
-.auto-translation-options .translation-notes-field { display: grid; gap: 5px; margin-bottom: 0; line-height: 1.35; }
-.translation-advanced-options { display: grid; gap: 10px; margin-top: 10px; }
-.translation-notes-field { display: grid; gap: 5px; width: 100%; }
+.translation-advanced-options .translation-notes-field { display: grid; gap: 8px; margin-bottom: 0; line-height: 1.35; }
+.translation-advanced-options { display: grid; gap: 14px; margin-top: 12px; }
+.translation-notes-field { display: grid; gap: 8px; width: 100%; margin-bottom: 0; line-height: 1.35; }
 .translation-notes-field textarea { width: 100%; resize: vertical; min-height: 54px; }
 .translation-style-select-row { display: flex; gap: 6px; align-items: center; }
 .translation-panel-fields .translation-style-select-row select { width: auto; flex: 1 1 0%; min-width: 0; }
@@ -809,7 +811,7 @@ body {
 .translation-panel-fields select { width: 100%; }
 .translation-panel-fields small { color: var(--muted); font-size: 11px; }
 .translation-model-footer button, .auto-translation-model-footer button { white-space: nowrap; }
-.translation-panel-fields > .translation-advanced-check { margin-top: calc(1.35em + 5px); min-height: 36px; line-height: 1.35; }
+.translation-panel-fields > .translation-advanced-check { margin-top: calc(1.35em + 8px); min-height: 36px; line-height: 1.35; }
 .translation-panel-preview[hidden], .translation-panel-status[hidden] { display: none; }
 .translation-panel-preview { padding-top: 12px; border-top: 1px solid var(--border); display: grid; gap: 8px; }
 .translation-panel-preview h4 { margin: 0; }
@@ -1295,7 +1297,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); }
 .btn-danger-outline { background: transparent; border-color: var(--danger); color: var(--danger-text); }
 .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn:focus-visible, .btn-icon:focus-visible, button:focus-visible, select:focus-visible,
-input:focus-visible, summary:focus-visible, a:focus-visible {
+input:focus-visible, textarea:focus-visible, summary:focus-visible, a:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }

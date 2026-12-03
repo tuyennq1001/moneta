@@ -756,3 +756,24 @@ def test_numeric_novel_sections_split_separately_from_frontmatter_disclaimer():
     assert [title for title, _ in chapters] == ["また、同じ夢を見ていた", "お断り", "1", "2", "3", "4"]
     assert len(chapters[1][1]) == 3  # お断り + disclaimer + credit only, not the novel!
 
+
+def test_translation_advanced_ui_spacing_and_focus_rings():
+    from pathlib import Path
+    import re
+
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "kindle_export" / "static" / "index.html").read_text(encoding="utf-8")
+    css = (root / "kindle_export" / "static" / "styles.css").read_text(encoding="utf-8")
+
+    # Home "Phong cách" select must use explicit wrapper + label[for] so label-to-control
+    # gap separates the label from the 2px focus outline + 2px offset.
+    assert '<div class="auto-translation-style-field">' in html
+    assert '<label for="autoTranslationStyle">Phong cách</label>' in html
+    assert not re.search(r"<label>\s*Phong cách\s*<select id=\"autoTranslationStyle\"", html)
+    assert ".auto-translation-advanced { margin-top: 12px; }" in css
+    assert ".auto-translation-model-field, .auto-translation-style-field, .translation-model-field { display: grid; gap: 8px; }" in css
+    assert ".translation-advanced-options { display: grid; gap: 14px; margin-top: 12px; }" in css
+    assert ".translation-panel-fields > .translation-advanced-check { margin-top: calc(1.35em + 8px); min-height: 36px; line-height: 1.35; }" in css
+    assert "textarea:focus-visible" in css
+
+
