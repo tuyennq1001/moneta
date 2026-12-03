@@ -465,6 +465,184 @@ def test_rewind_accepts_hidden_previous_control_after_reverse_navigation_reaches
     assert state.position == 0
 
 
+def test_rewind_accepts_hidden_previous_control_after_single_reverse_turn(
+    monkeypatch,
+) -> None:
+    class FakePageState:
+        position = 1
+
+    state = FakePageState()
+
+    class FakeLocator:
+        def __init__(self, name: str):
+            self.name = name
+            self.first = self
+
+        def count(self):
+            if "Table of Contents" in self.name or "previous" in self.name.lower():
+                return 0
+            if "next" in self.name.lower():
+                return 1
+            return 1 if self.name == "#reader-image" else 0
+
+        def is_visible(self):
+            return True
+
+        def is_enabled(self):
+            return True
+
+        def get_attribute(self, name: str, **_kwargs):
+            if name == "src":
+                return f"blob:page-{state.position}"
+            return None
+
+        def click(self, **_kwargs):
+            pass
+
+    class FakePage:
+        mouse = SimpleNamespace(move=lambda *args: None)
+
+        def __init__(self):
+            self.keyboard = SimpleNamespace(press=self._press)
+
+        def _press(self, key: str):
+            if key == "ArrowLeft" and state.position > 0:
+                state.position -= 1
+
+        def evaluate(self, _script: str):
+            return None
+
+        def locator(self, selector: str):
+            return FakeLocator(selector)
+
+        def wait_for_timeout(self, _ms: int):
+            pass
+
+    monkeypatch.setattr(autopilot_web, "_close_any_open_menus", lambda _page: None)
+    monkeypatch.setattr(autopilot_web, "_interruptible_wait", lambda *_args: None)
+    monkeypatch.setattr(autopilot_web, "_detect_live_reading_direction", lambda *_args: "right")
+
+    direction, verified = autopilot_web._rewind_to_book_beginning(
+        FakePage(),
+        "#reader-image",
+        "right",
+        {"toc": []},
+    )
+
+    assert direction == "right"
+    assert verified is True
+    assert state.position == 0
+
+
+def test_rewind_accepts_hidden_previous_control_when_already_at_cover(
+    monkeypatch,
+) -> None:
+    class FakeLocator:
+        def __init__(self, name: str):
+            self.name = name
+            self.first = self
+
+        def count(self):
+            if "Table of Contents" in self.name or "previous" in self.name.lower():
+                return 0
+            if "next" in self.name.lower():
+                return 1
+            return 1 if self.name == "#reader-image" else 0
+
+        def is_visible(self):
+            return True
+
+        def is_enabled(self):
+            return True
+
+        def get_attribute(self, name: str, **_kwargs):
+            return "blob:cover" if name == "src" else None
+
+        def click(self, **_kwargs):
+            pass
+
+    class FakePage:
+        mouse = SimpleNamespace(move=lambda *args: None)
+        keyboard = SimpleNamespace(press=lambda *_args: None)
+
+        def evaluate(self, _script: str):
+            return None
+
+        def locator(self, selector: str):
+            return FakeLocator(selector)
+
+        def wait_for_timeout(self, _ms: int):
+            pass
+
+    monkeypatch.setattr(autopilot_web, "_close_any_open_menus", lambda _page: None)
+    monkeypatch.setattr(autopilot_web, "_interruptible_wait", lambda *_args: None)
+    monkeypatch.setattr(autopilot_web, "_detect_live_reading_direction", lambda *_args: "right")
+
+    direction, verified = autopilot_web._rewind_to_book_beginning(
+        FakePage(),
+        "#reader-image",
+        "right",
+        {"toc": []},
+    )
+
+    assert direction == "right"
+    assert verified is True
+
+
+def test_rewind_rejects_missing_controls_when_reader_has_no_image_or_next(
+    monkeypatch,
+) -> None:
+    for has_image, has_next in ((False, True), (True, False)):
+        class FakeLocator:
+            def __init__(self, name: str):
+                self.name = name
+                self.first = self
+
+            def count(self):
+                if "next" in self.name.lower():
+                    return 1 if has_next else 0
+                if self.name == "#reader-image":
+                    return 1 if has_image else 0
+                return 0
+
+            def is_visible(self):
+                return True
+
+            def is_enabled(self):
+                return True
+
+            def get_attribute(self, name: str, **_kwargs):
+                return "blob:cover" if (name == "src" and has_image) else None
+
+            def click(self, **_kwargs):
+                pass
+
+        class FakePage:
+            mouse = SimpleNamespace(move=lambda *args: None)
+            keyboard = SimpleNamespace(press=lambda *_args: None)
+
+            def evaluate(self, _script: str):
+                return None
+
+            def locator(self, selector: str):
+                return FakeLocator(selector)
+
+            def wait_for_timeout(self, _ms: int):
+                pass
+
+        monkeypatch.setattr(autopilot_web, "_close_any_open_menus", lambda _page: None)
+        monkeypatch.setattr(autopilot_web, "_interruptible_wait", lambda *_args: None)
+        monkeypatch.setattr(autopilot_web, "_detect_live_reading_direction", lambda *_args: "right")
+
+        _dir, verified = autopilot_web._rewind_to_book_beginning(
+            FakePage(),
+            "#reader-image",
+            "right",
+            {"toc": []},
+        )
+        assert verified is False
+
+
 def test_autopilot_api_end_to_end_mocked(tmp_path: Path, monkeypatch) -> None:
     import kindle_export.config as cfg
     import kindle_export.server as srv
@@ -645,8 +823,8 @@ def test_sync_kindle_library_uses_headless_default_and_paginated_api(
                                 "asin": "B00SAMPLE1",
                                 "title": "サンプル本",
                                 "authors": ["Author, A"],
-                                "originType": "SAMPLE",
-                                "resourceType": "SAMPLE",
+                                "originType": "PURCHASE",
+                                "resourceType": "EBOOK_SAMPLE",
                             },
                         ],
                         "paginationToken": "tok-page-2",
@@ -837,3 +1015,41 @@ def test_autopilot_run_defaults_to_headless_true(tmp_path: Path, monkeypatch) ->
             break
         time.sleep(0.02)
     assert captured_headless == [True]
+
+
+def test_amazon_status_normalizes_cached_ebook_sample_flags(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import kindle_export.server as srv
+
+    cache_path = tmp_path / "kindle_library.json"
+    atomic_write_json(
+        cache_path,
+        {
+            "domain": "read.amazon.co.jp",
+            "books": [
+                {
+                    "asin": "B0873ZP491",
+                    "title": "Purchased Book",
+                    "origin_type": "PURCHASE",
+                    "resource_type": "EBOOK",
+                    "is_sample": False,
+                    "is_personal_doc": False,
+                },
+                {
+                    "asin": "B015ND2B0K",
+                    "title": "Sample Book",
+                    "origin_type": "PURCHASE",
+                    "resource_type": "EBOOK_SAMPLE",
+                    "is_sample": False,
+                    "is_personal_doc": False,
+                },
+            ],
+        },
+    )
+    monkeypatch.setattr(srv, "KINDLE_LIBRARY_CACHE", cache_path)
+    res = TestClient(app).get("/api/amazon/status")
+    assert res.status_code == 200
+    books = res.json()["library"]["books"]
+    assert books[0]["is_sample"] is False
+    assert books[1]["is_sample"] is True

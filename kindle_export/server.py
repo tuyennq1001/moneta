@@ -22,6 +22,7 @@ from .autopilot_web import (
     CHROME_PROFILE_DIR,
     KINDLE_LIBRARY_CACHE,
     _should_replace_placeholder_title,
+    apply_library_book_flags,
     get_today_capture_stats,
     get_browser_session_status,
     open_amazon_login,
@@ -1952,6 +1953,11 @@ def api_amazon_status() -> dict[str, Any]:
     if KINDLE_LIBRARY_CACHE.is_file():
         try:
             library_data = json.loads(KINDLE_LIBRARY_CACHE.read_text(encoding="utf-8"))
+            if isinstance(library_data, dict) and isinstance(library_data.get("books"), list):
+                library_data["books"] = [
+                    apply_library_book_flags(b) if isinstance(b, dict) else b
+                    for b in library_data["books"]
+                ]
         except Exception:
             pass
     auth_job = job_manager.get_latest_for_book(AMAZON_AUTH_JOB_KEY)
