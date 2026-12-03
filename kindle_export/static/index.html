@@ -28,7 +28,7 @@
       <div id="bookList" class="book-list"></div>
 
       <div class="sidebar-footer">
-        <div class="status-rows">
+        <div class="status-rows" hidden>
           <button id="quickAmazonBtn" type="button" class="status-chip-row" title="Quản lý đăng nhập Amazon">
             <span id="amazonDot" class="dot warn"></span>
             <span id="amazonLabel">Amazon: Chưa đăng nhập</span>
@@ -38,6 +38,7 @@
             <span id="aiLabel">AI: Chưa kết nối</span>
           </button>
         </div>
+        <div id="sidebarJobStatus" class="sidebar-job-status" role="status" hidden></div>
         <div class="sidebar-footer-actions">
           <button id="themeToggleBtn" type="button" class="btn-icon theme-toggle-btn" title="Chuyển sang giao diện sáng" aria-label="Chuyển sang giao diện sáng">
             <svg id="themeIconSun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -104,9 +105,8 @@
           <!-- Collapsible Amazon Shelf Panel -->
           <div id="shelfPanel" class="shelf-panel" style="display:none;">
             <div class="shelf-top">
-              <select id="autoDomainSelect">
+              <select id="autoDomainSelect" hidden>
                 <option value="read.amazon.co.jp">🇯🇵 read.amazon.co.jp (Nhật)</option>
-                <option value="read.amazon.com">🇺🇸 read.amazon.com (Quốc tế)</option>
               </select>
               <button id="amazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden>🔑 Đăng nhập Amazon</button>
               <button id="amazonLibraryBtn" type="button" class="btn btn-secondary btn-sm">🔄 Quét kệ sách</button>
@@ -400,6 +400,7 @@
               <span id="readerPartialPill" class="status-pill running" style="display:none;">Đang cập nhật</span>
               <button id="readerCoverBtn" type="button" class="btn btn-secondary btn-sm">▣ Xem bìa</button>
             </div>
+            <a id="readerDownloadBtn" class="btn btn-primary btn-sm" href="#" download style="display:none;">Lưu .EPUB</a>
           </div>
 
           <div class="reader-modes">
@@ -415,16 +416,26 @@
           </div>
 
           <div class="reader-right">
+            <button id="readerTocToggleBtn" type="button" class="btn btn-secondary btn-sm" aria-pressed="true">Mục lục</button>
+            <details class="reader-menu">
+              <summary class="btn btn-secondary btn-sm">Hiển thị</summary>
+              <div class="reader-menu-content">
+                <button id="readerLayoutBtn" type="button" class="btn btn-secondary btn-sm" title="Chuyển giữa đọc ngang và cuộn dọc">Đọc ngang</button>
+                <button id="readerSpreadBtn" type="button" class="btn btn-secondary btn-sm">1 trang</button>
+                <button id="readerFontMinusBtn" type="button" class="btn btn-secondary btn-sm" aria-label="Giảm cỡ chữ">A-</button>
+                <button id="readerFontPlusBtn" type="button" class="btn btn-secondary btn-sm" aria-label="Tăng cỡ chữ">A+</button>
+              </div>
+            </details>
+            <details class="reader-menu reader-edit-menu">
+              <summary class="btn btn-secondary btn-sm">Sửa bản dịch</summary>
+              <div class="reader-menu-content">
             <input id="readerFindText" type="search" placeholder="Tìm trong bản dịch" aria-label="Tìm nội dung cần thay thế" />
             <input id="readerReplaceText" type="text" placeholder="Thay bằng" aria-label="Nội dung thay thế" />
             <button id="readerReplaceAllBtn" type="button" class="btn btn-secondary btn-sm">Thay tất cả</button>
             <button id="readerAuditRepairBtn" type="button" class="btn btn-secondary btn-sm" title="AI rà các đoạn còn chữ Nhật, giữ tên riêng và câu trích dẫn có chủ ý">🌐 Rà & sửa</button>
-            <button id="readerLayoutBtn" type="button" class="btn btn-secondary btn-sm" title="Chuyển giữa đọc ngang (lật trang) và cuộn dọc">📖 Đọc ngang</button>
-            <button id="readerSpreadBtn" type="button" class="btn btn-secondary btn-sm" title="Chuyển 1 trang hoặc 2 trang song song">1 trang</button>
-            <button id="readerFontMinusBtn" type="button" class="btn btn-secondary btn-sm">A-</button>
-            <button id="readerFontPlusBtn" type="button" class="btn btn-secondary btn-sm">A+</button>
+              </div>
+            </details>
             <button id="readerRefreshBtn" type="button" class="btn btn-secondary btn-sm" title="Làm mới nội dung mới nhất">🔄</button>
-            <a id="readerDownloadBtn" class="btn btn-primary btn-sm" href="#" download style="display:none;">⬇️ Lưu .EPUB</a>
           </div>
         </div>
 
