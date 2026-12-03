@@ -607,3 +607,233 @@ def test_amazon_library_sync_runs_as_visible_background_job(tmp_path: Path, monk
     status = client.get("/api/amazon/status").json()
     assert status["library_job"]["job_id"] == job["job_id"]
     assert status["library"]["books"][0]["asin"] == "B0873ZP491"
+
+
+def test_sync_kindle_library_uses_headless_default_and_paginated_api(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cache_path = tmp_path / "kindle_library.json"
+    monkeypatch.setattr(autopilot_web, "CHROME_PROFILE_DIR", tmp_path / "profile")
+    monkeypatch.setattr(autopilot_web, "KINDLE_LIBRARY_CACHE", cache_path)
+
+    launch_calls: list[dict] = []
+
+    class FakePage:
+        url = "https://read.amazon.co.jp/kindle-library"
+
+        def goto(self, *args, **kwargs):
+            pass
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def evaluate(self, script, arg=None):
+            if "paginationToken" in script:
+                if not arg:
+                    return {
+                        "ok": True,
+                        "itemsList": [
+                            {
+                                "asin": "b0873zp491",
+                                "title": "カエルの楽園",
+                                "authors": ["百田, 尚樹"],
+                                "productUrl": "https://m.media-amazon.com/images/I/cover1.jpg",
+                                "originType": "PURCHASE",
+                                "resourceType": "EBOOK",
+                            },
+                            {
+                                "asin": "B00SAMPLE1",
+                                "title": "サンプル本",
+                                "authors": ["Author, A"],
+                                "originType": "SAMPLE",
+                                "resourceType": "SAMPLE",
+                            },
+                        ],
+                        "paginationToken": "tok-page-2",
+                    }
+                if arg == "tok-page-2":
+                    return {
+                        "ok": True,
+                        "itemsList": [
+                            {
+                                "asin": "B0873ZP491",
+                                "title": "Duplicate ignored",
+                                "authors": ["Someone"],
+                                "originType": "PURCHASE",
+                            },
+                            {
+                                "asin": "B00PDOC123",
+                                "title": "My Doc",
+                                "authors": [],
+                                "originType": "PERSONAL_DOCUMENT",
+                                "resourceType": "PDOC",
+                            },
+                        ],
+                        "paginationToken": "",
+                    }
+            return []
+
+    context = SimpleNamespace(pages=[FakePage()], close=lambda: None)
+
+    def _launch(**kwargs):
+        launch_calls.append(kwargs)
+        return context
+
+    chromium = SimpleNamespace(launch_persistent_context=_launch)
+    monkeypatch.setattr(
+        autopilot_web,
+        "_get_sync_playwright",
+        lambda: lambda: nullcontext(SimpleNamespace(chromium=chromium)),
+    )
+
+    books = autopilot_web.sync_kindle_library(domain="read.amazon.co.jp")
+    assert launch_calls[0]["headless"] is True
+    assert [b["asin"] for b in books] == ["B0873ZP491", "B00SAMPLE1", "B00PDOC123"]
+    assert books[0]["author"] == "百田尚樹"
+    assert books[0]["cover_url"] == "https://m.media-amazon.com/images/I/cover1.jpg"
+    assert books[0]["is_sample"] is False
+    assert books[1]["is_sample"] is True
+    assert books[2]["is_personal_doc"] is True
+
+    cached = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert cached["synced_at"]
+    assert len(cached["books"]) == 3
+
+
+def test_sync_kindle_library_falls_back_to_dom_scroll_when_api_empty(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cache_path = tmp_path / "kindle_library.json"
+    monkeypatch.setattr(autopilot_web, "CHROME_PROFILE_DIR", tmp_path / "profile")
+    monkeypatch.setattr(autopilot_web, "KINDLE_LIBRARY_CACHE", cache_path)
+
+    scroll_count = 0
+
+    class FakePage:
+        url = "https://read.amazon.co.jp/kindle-library"
+
+        def goto(self, *args, **kwargs):
+            pass
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def evaluate(self, script, arg=None):
+            nonlocal scroll_count
+            if "paginationToken" in script:
+                return {"ok": False, "status": 404}
+            if "window.scrollBy" in script:
+                scroll_count += 1
+                return {"height": 2000, "count": 1}
+            return [
+                {
+                    "asin": "B07GYMDBCM",
+                    "title": "Fallback Book",
+                    "author": "Test Author",
+                    "cover_url": "https://m.media-amazon.com/images/I/fb.jpg",
+                    "is_sample": False,
+                    "is_personal_doc": False,
+                }
+            ]
+
+    context = SimpleNamespace(pages=[FakePage()], close=lambda: None)
+    chromium = SimpleNamespace(launch_persistent_context=lambda **kwargs: context)
+    monkeypatch.setattr(
+        autopilot_web,
+        "_get_sync_playwright",
+        lambda: lambda: nullcontext(SimpleNamespace(chromium=chromium)),
+    )
+
+    books = autopilot_web.sync_kindle_library(domain="read.amazon.co.jp")
+    assert scroll_count >= 2
+    assert len(books) == 1
+    assert books[0]["asin"] == "B07GYMDBCM"
+    assert books[0]["title"] == "Fallback Book"
+
+
+def test_amazon_login_auto_syncs_library_and_survives_sync_errors(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cache_path = tmp_path / "kindle_library.json"
+    monkeypatch.setattr(autopilot_web, "CHROME_PROFILE_DIR", tmp_path / "profile")
+    monkeypatch.setattr(autopilot_web, "KINDLE_LIBRARY_CACHE", cache_path)
+
+    class FakePage:
+        url = "https://www.amazon.co.jp/ap/signin"
+        closed = False
+
+        def goto(self, *args, **kwargs):
+            pass
+
+        def is_closed(self):
+            return self.closed
+
+        def wait_for_timeout(self, ms):
+            self.url = "https://read.amazon.co.jp/kindle-library"
+
+        def evaluate(self, script, arg=None):
+            return {
+                "ok": True,
+                "itemsList": [
+                    {
+                        "asin": "B0873ZP491",
+                        "title": "Auto Synced Book",
+                        "authors": ["Author, One"],
+                        "originType": "PURCHASE",
+                    }
+                ],
+                "paginationToken": "",
+            }
+
+    context = SimpleNamespace(pages=[FakePage()], close=lambda: None)
+    chromium = SimpleNamespace(launch_persistent_context=lambda **kwargs: context)
+    monkeypatch.setattr(
+        autopilot_web,
+        "_get_sync_playwright",
+        lambda: lambda: nullcontext(SimpleNamespace(chromium=chromium)),
+    )
+
+    res = autopilot_web.open_amazon_login(timeout_sec=2)
+    assert res["authenticated"] is True
+    assert res["library_synced"] is True
+    assert res["library_count"] == 1
+    assert json.loads(cache_path.read_text(encoding="utf-8"))["books"][0]["asin"] == "B0873ZP491"
+
+    # Even if library extraction raises, login still succeeds
+    monkeypatch.setattr(
+        autopilot_web,
+        "_extract_kindle_library_from_page",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("network glitch")),
+    )
+    res2 = autopilot_web.open_amazon_login(timeout_sec=2)
+    assert res2["authenticated"] is True
+    assert res2["library_synced"] is False
+
+
+def test_autopilot_run_defaults_to_headless_true(tmp_path: Path, monkeypatch) -> None:
+    import kindle_export.config as cfg
+    import kindle_export.server as srv
+
+    books_tmp = tmp_path / "books"
+    books_tmp.mkdir()
+    monkeypatch.setattr(cfg, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr(srv, "BOOKS_DIR", books_tmp)
+    monkeypatch.setattr("kindle_export.storage.BOOKS_DIR", books_tmp)
+
+    captured_headless: list[bool] = []
+
+    def _fake_capture(workspace: BookWorkspace, asin: str, **kwargs):
+        captured_headless.append(bool(kwargs.get("headless")))
+        return {"stopped": True, "saved_pages": 0, "total_pages": 0}
+
+    monkeypatch.setattr(srv, "run_web_autopilot_capture", _fake_capture)
+    client = TestClient(app)
+    resp = client.post("/api/autopilot/run", json={"kindle_input": "B0873ZP491"})
+    assert resp.status_code == 200
+    jid = resp.json()["job"]["job_id"]
+    for _ in range(50):
+        st = client.get(f"/api/jobs/{jid}").json()["status"]
+        if st in ("completed", "failed", "stopped"):
+            break
+        time.sleep(0.02)
+    assert captured_headless == [True]
