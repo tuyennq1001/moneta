@@ -352,3 +352,340 @@ def test_ocr_failure_summary_is_grouped():
     failed = [(f"page_{i:04d}.png", "Thất bại: ChatGPT lỗi") for i in range(2, 103)]
     msg = _format_ocr_failure_summary(failed, aborted_early=False)
     assert msg.count("ChatGPT lỗi") == 1 and "101 trang" in msg
+
+
+def test_near_duplicate_signature_tolerates_tiny_pixel_noise(tmp_path):
+    from PIL import Image, ImageDraw
+
+    from kindle_export.storage import analyze_page_image, signatures_match
+
+    base = Image.new("RGB", (800, 600), "white")
+    ImageDraw.Draw(base).text((100, 200), "Hello Kindle page", fill="black")
+    noisy = base.copy()
+    noisy.putpixel((400, 300), (64, 64, 64))
+    other = Image.new("RGB", (800, 600), "white")
+    ImageDraw.Draw(other).rectangle((100, 100, 700, 500), fill="black")
+    a, b, c = (analyze_page_image(_png_bytes(i)) for i in (base, noisy, other))
+    assert a["md5"] != b["md5"]
+    assert signatures_match(a["signature"], b["signature"])
+    assert not signatures_match(a["signature"], c["signature"])
+    from kindle_export.storage import near_duplicate_images
+
+    assert near_duplicate_images(_png_bytes(base), _png_bytes(noisy))
+    assert not near_duplicate_images(_png_bytes(base), _png_bytes(other))
+
+
+def _png_bytes(image):
+    from io import BytesIO
+
+    buf = BytesIO()
+    image.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_publisher_toc_ignores_printed_toc_page_entries():
+    from kindle_export.models import DocumentBlock
+    from kindle_export.toc_utils import group_blocks_into_chapters
+
+    def blk(i, type_, text, page):
+        return DocumentBlock(id=f"b{i}", type=type_, level=1 if type_ == "heading" else 0,
+                             text=text, source_pages=[page])
+
+    long = "This is a long body paragraph that clearly belongs to real content and not the TOC. " * 2
+    blocks = [
+        blk(0, "heading", "Table of Contents", "page_0001.png"),
+        blk(1, "paragraph", "Introduction", "page_0001.png"),
+        blk(2, "paragraph", "Ch 1 - First chapter", "page_0001.png"),
+        blk(3, "heading", "Introduction", "page_0002.png"),
+        blk(4, "paragraph", long, "page_0002.png"),
+        blk(5, "heading", "1 First chapter", "page_0003.png"),
+        blk(6, "paragraph", long, "page_0003.png"),
+    ]
+    toc = [
+        {"label": "Introduction", "tocPositionId": 10},
+        {"label": "Ch 1 - First chapter", "tocPositionId": 500},
+    ]
+    chapters = group_blocks_into_chapters(
+        blocks=blocks, fallback_title="Book", book_title="Book", pub_title="Book",
+        book_author="", publisher_toc=toc,
+    )
+    sizes = {title: len(items) for title, items in chapters}
+    assert all(n >= 2 for title, n in sizes.items() if "First" in title or title == "Introduction"), sizes
+
+
+def test_edition_more_menu_survives_detail_poll_refresh():
+    import subprocess
+    from pathlib import Path
+
+    app_js = Path("kindle_export/static/app.js")
+    syntax = subprocess.run(["node", "--check", str(app_js)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+    src = app_js.read_text(encoding="utf-8")
+    assert "const editionMenuIsOpen = hasOpenEditionMenu();" in src
+    assert "if (!translationPanelVisible && !sourceSelectIsActive && !editionMenuIsOpen)" in src
+    assert "else if (editionMenuIsOpen)" in src
+    assert "closeActiveEditionMenu(false);" in src
+
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync("kindle_export/static/app.js", "utf8");
+const start = src.indexOf("const openEditionHistoryKeys");
+const end = src.indexOf("function renderEditionMoreMenu");
+const snippet = src.slice(start, end);
+
+let triggerAttrs = {};
+const trigger = {
+  setAttribute(k, v) { triggerAttrs[k] = v; },
+  getBoundingClientRect() { return { right: 500, bottom: 200, top: 170 }; },
+};
+const popover = {
+  hidden: true,
+  style: {},
+  contains() { return false; },
+  getBoundingClientRect() { return { width: 180, height: 120 }; },
+};
+let renderCalls = 0;
+let timers = [];
+const ctx = {
+  $: (id) => id === "editionsMatrix" ? { contains: (el) => el === trigger } : null,
+  currentView: "detail",
+  currentBookDetail: { book_id: "b1" },
+  renderDetailView() { renderCalls += 1; },
+  window: {
+    innerWidth: 1200,
+    innerHeight: 800,
+    setTimeout(fn) { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+    addEventListener() {},
+  },
+  document: { addEventListener() {} },
+};
+vm.runInNewContext(
+  snippet + "; this._api = { openEditionMenu, closeActiveEditionMenu, hasOpenEditionMenu, setDeferred: (v) => { editionsMatrixRenderDeferred = v; } };",
+  ctx
+);
+ctx._api.openEditionMenu(trigger, popover);
+if (!ctx._api.hasOpenEditionMenu() || popover.hidden) throw new Error("Menu should be open");
+ctx._api.setDeferred(true);
+ctx._api.closeActiveEditionMenu();
+if (ctx._api.hasOpenEditionMenu() || !popover.hidden) throw new Error("Menu should close");
+while (timers.length) timers.shift()();
+if (renderCalls !== 1) throw new Error("Expected 1 deferred render after menu close, got " + renderCalls);
+"""
+    run = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr + run.stdout
+
+
+def test_sidebar_syncs_current_book_and_background_running_books():
+    import subprocess
+
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync("kindle_export/static/app.js", "utf8");
+const syncStart = src.indexOf("function syncBookSummaryIntoSidebar(");
+const syncEnd = src.indexOf("async function refreshCurrentBook()");
+const syncSnippet = src.slice(syncStart, syncEnd);
+const pollStart = src.indexOf("async function pollLoop()");
+const pollEnd = src.indexOf("(async function bootstrap()");
+const pollSnippet = src.slice(pollStart, pollEnd);
+
+let sidebarCalls = 0;
+let booksFetchCalls = 0;
+const ctx = {
+  books: [
+    { book_id: "b1", title: "Book 1", page_count: 10, capture_state: "complete", exports: [], latest_job: { status: "running" } },
+    { book_id: "b2", title: "Book 2", page_count: 0, capture_state: "empty", exports: [], latest_job: { status: "running" } },
+  ],
+  currentBookId: "b1",
+  currentBookDetail: { book_id: "b1", title: "Book 1", page_count: 10, capture_state: "complete", exports: [], latest_job: { status: "completed" } },
+  currentView: "detail",
+  renderSidebar() { sidebarCalls += 1; },
+  async loadAmazonStatus() {},
+  async refreshCurrentBook() {},
+  async loadPreviewData() {},
+  async api(url) {
+    if (url === "/api/books") {
+      booksFetchCalls += 1;
+      return {
+        books: [
+          { book_id: "b1", title: "Book 1", page_count: 10, capture_state: "complete", exports: [], latest_job: { status: "completed" } },
+          { book_id: "b2", title: "Book 2", page_count: 0, capture_state: "empty", exports: [], latest_job: { status: "failed" } },
+        ],
+      };
+    }
+    return {};
+  },
+};
+vm.runInNewContext(syncSnippet + "\\n" + pollSnippet + "; this._sync = syncBookSummaryIntoSidebar; this._poll = pollLoop;", ctx);
+ctx._sync(ctx.currentBookDetail);
+if (ctx.books[0].latest_job.status !== "completed" || sidebarCalls !== 1) {
+  throw new Error("Expected syncBookSummaryIntoSidebar to clear running status and renderSidebar");
+}
+(async () => {
+  await ctx._poll();
+  if (booksFetchCalls !== 1 || ctx.books[1].latest_job.status !== "failed" || sidebarCalls !== 2) {
+    throw new Error("Expected pollLoop to refresh /api/books while another book is running");
+  }
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    run = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr + run.stdout
+
+
+def test_sample_reader_url_and_wait_diagnostics(tmp_path, monkeypatch):
+    import json
+    import threading
+    import pytest
+    import kindle_export.autopilot_web as aw
+
+    cache_path = tmp_path / "kindle_library.json"
+    cache_path.write_text(
+        json.dumps(
+            {
+                "domain": "read.amazon.co.jp",
+                "books": [
+                    {
+                        "asin": "B00C7PU87G",
+                        "origin_type": "PURCHASE",
+                        "resource_type": "EBOOK_SAMPLE",
+                        "is_sample": False,
+                        "cover_url": "https://m.media-amazon.com/images/I/test.jpg",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(aw, "KINDLE_LIBRARY_CACHE", cache_path)
+    entry = aw._cached_library_entry("B00C7PU87G", "read.amazon.co.jp")
+    assert entry is not None and entry["is_sample"] is True
+    assert aw._build_reader_url("read.amazon.co.jp", "B00C7PU87G", is_sample=True) == (
+        "https://read.amazon.co.jp/?asin=B00C7PU87G&isSample=true"
+    )
+    assert aw._build_reader_url("read.amazon.co.jp", "B00C7PU87G", is_sample=False) == (
+        "https://read.amazon.co.jp/?asin=B00C7PU87G"
+    )
+
+    class _TimeoutError(Exception):
+        pass
+
+    TimeoutErrorCls = type("TimeoutError", (_TimeoutError,), {})
+
+    class _FakeLoc:
+        def __init__(self, count=0):
+            self._count = count
+
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return self._count
+
+        def is_visible(self):
+            return False
+
+        def locator(self, _sel):
+            return _FakeLoc(0)
+
+    class _FakePage:
+        url = "https://read.amazon.co.jp/?asin=B00C7PU87G&isSample=true"
+
+        def wait_for_selector(self, _selector, timeout=0):
+            raise TimeoutErrorCls("timeout")
+
+        def locator(self, _sel):
+            return _FakeLoc(0)
+
+    with pytest.raises(RuntimeError, match="EBOOK_SAMPLE"):
+        aw._wait_for_selector_interruptibly(
+            _FakePage(),
+            "#kr-renderer",
+            0,
+            threading.Event(),
+            is_sample=True,
+            expected_asin="B00C7PU87G",
+        )
+
+
+def test_render_amazon_login_state_disables_settings_login_when_logged_in():
+    import subprocess
+    from pathlib import Path
+
+    app_js = (
+        Path(__file__).resolve().parents[1]
+        / "kindle_export"
+        / "static"
+        / "app.js"
+    ).read_text(encoding="utf-8")
+
+    start = app_js.index("function isAmazonLoginBusy()")
+    end = app_js.index("async function loadAmazonStatus()")
+    snippet = app_js[start:end]
+
+    node_script = f"""
+const vm = require("vm");
+const elements = new Map();
+function el(id) {{
+  if (!elements.has(id)) {{
+    elements.set(id, {{ id, hidden: false, disabled: false, textContent: "", className: "", title: "" }});
+  }}
+  return elements.get(id);
+}}
+const ctx = {{
+  $: (id) => el(id),
+  document: {{ querySelector: () => null }},
+  amazonLoginPending: false,
+  amazonStopPending: false,
+  amazonLibraryPending: false,
+  amazonLoginRequired: false,
+  amazonLoginError: "",
+  currentBookDetail: null,
+  amazonStatus: {{ has_profile: false, auth_job: null, browser_session: null }},
+}};
+vm.runInNewContext({snippet!r} + "; this._render = renderAmazonLoginState;", ctx);
+
+ctx._render();
+if (el("setLoginAmazonJpBtn").disabled !== false) {{
+  throw new Error("Expected setLoginAmazonJpBtn enabled when not logged in");
+}}
+
+ctx.amazonStatus = {{ has_profile: true, auth_job: null, browser_session: null }};
+ctx._render();
+if (el("setLoginAmazonJpBtn").disabled !== true) {{
+  throw new Error("Expected setLoginAmazonJpBtn disabled when already logged in");
+}}
+
+ctx.amazonLoginRequired = true;
+ctx._render();
+if (el("setLoginAmazonJpBtn").disabled !== false) {{
+  throw new Error("Expected setLoginAmazonJpBtn re-enabled when loginRequired is true");
+}}
+"""
+    run = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr + run.stdout
+
+
+def test_settings_save_keeps_modal_open_and_css_controls_aligned():
+    from pathlib import Path
+
+    static_dir = Path(__file__).resolve().parents[1] / "kindle_export" / "static"
+    css = (static_dir / "styles.css").read_text(encoding="utf-8")
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="settingsSaveStatus"' in html
+    assert ".translation-panel-fields .translation-style-select-row select" in css
+    assert "white-space: nowrap; flex-shrink: 0; height: 36px;" in css
+    assert "height: 36px;\n  min-height: 36px;" in css
+
+    save_start = app_js.index('$("saveSettingsBtn").addEventListener("click"')
+    save_end = app_js.index("// --- Reader", save_start) if "// --- Reader" in app_js[save_start:] else len(app_js)
+    save_block = app_js[save_start:save_end]
+    assert "closeSettingsModal()" not in save_block
+    assert 'setSettingsSaveStatus("✅ Đã lưu cài đặt")' in save_block
+    assert "syncDraftDefaultStyleSelect();" in save_block
+

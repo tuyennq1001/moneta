@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .models import DirectionType
-from .storage import BookWorkspace, analyze_page_image, atomic_write_bytes
+from .storage import BookWorkspace, analyze_page_image, atomic_write_bytes, near_duplicate_images, signatures_match
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -92,6 +92,9 @@ class PageIngestTracker:
         self.workspace.ensure_dirs()
         self.prev_frame_md5: str | None = None
         self.seen_md5s: set[str] = set()
+        self.prev_signature: bytes | None = None
+        self.prev_bytes: bytes | None = None
+        self.seen_signatures: list[tuple[bytes, Path]] = []
         self.consecutive_duplicates: int = 0
         self.saved_in_session: int = 0
         self.next_idx: int = self.workspace.next_page_index() if resume else 1
@@ -101,10 +104,19 @@ class PageIngestTracker:
                 try:
                     info = analyze_page_image(p)
                     self.seen_md5s.add(info["md5"])
+                    self.seen_signatures.append((info["signature"], p))
                 except Exception:
                     pass
         else:
             self.workspace.clear_pages_and_cache()
+
+    def has_seen_image(self, info: dict[str, Any], image_bytes: bytes) -> bool:
+        if info["md5"] in self.seen_md5s:
+            return True
+        return any(
+            signatures_match(info["signature"], sig) and near_duplicate_images(image_bytes, path)
+            for sig, path in self.seen_signatures
+        )
 
     def ingest(self, image_bytes: bytes, ext: str = ".png") -> dict[str, Any]:
         info = analyze_page_image(image_bytes)
@@ -116,7 +128,14 @@ class PageIngestTracker:
             )
 
         md5 = info["md5"]
-        if self.prev_frame_md5 is not None and md5 == self.prev_frame_md5:
+        if self.prev_frame_md5 is not None and (
+            md5 == self.prev_frame_md5
+            or (
+                signatures_match(info["signature"], self.prev_signature)
+                and self.prev_bytes is not None
+                and near_duplicate_images(image_bytes, self.prev_bytes)
+            )
+        ):
             self.consecutive_duplicates += 1
             reached_end = self.consecutive_duplicates >= self.same_limit
             return {
@@ -130,9 +149,11 @@ class PageIngestTracker:
             }
 
         self.prev_frame_md5 = md5
+        self.prev_signature = info["signature"]
+        self.prev_bytes = image_bytes
         self.consecutive_duplicates = 0
 
-        if md5 in self.seen_md5s:
+        if self.has_seen_image(info, image_bytes):
             return {
                 "status": "skipped_existing",
                 "done": False,
@@ -147,6 +168,7 @@ class PageIngestTracker:
         page_filename = f"page_{self.next_idx:04d}{ext}"
         out_path = self.workspace.pages_dir / page_filename
         atomic_write_bytes(out_path, image_bytes)
+        self.seen_signatures.append((info["signature"], out_path))
         self.next_idx += 1
         self.saved_in_session += 1
 

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark light" />
   <title>Moneta</title>
-  <link rel="stylesheet" href="/styles.css?v=1.0.16-lang-cleanup" />
+  <link rel="stylesheet" href="/styles.css?v=1.0.17" />
 </head>
 <body>
   <div class="app-shell">
@@ -22,7 +22,7 @@
         </div>
       </div>
 
-      <button id="navNewBookBtn" class="btn btn-primary btn-block">+ Xuất sách mới</button>
+      <button id="navNewBookBtn" class="btn btn-primary btn-block">🏠 Home</button>
 
       <div class="sidebar-section-label">Thư viện sách</div>
       <div id="bookList" class="book-list"></div>
@@ -846,12 +846,15 @@
       </div>
 
       <footer class="settings-modal-footer">
-        <button id="cancelSettingsBtn" type="button" class="btn btn-secondary">Đóng</button>
-        <button id="saveSettingsBtn" type="button" class="btn btn-primary">Lưu cài đặt</button>
+        <span id="settingsSaveStatus" class="settings-save-status" role="status" aria-live="polite"></span>
+        <div class="settings-modal-footer-actions">
+          <button id="cancelSettingsBtn" type="button" class="btn btn-secondary">Đóng</button>
+          <button id="saveSettingsBtn" type="button" class="btn btn-primary">Lưu cài đặt</button>
+        </div>
       </footer>
     </section>
   </div>
 
-  <script src="/app.js?v=1.0.16-lang-cleanup"></script>
+  <script src="/app.js?v=1.0.17"></script>
 </body>
 </html>

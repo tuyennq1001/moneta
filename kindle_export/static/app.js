@@ -92,6 +92,10 @@ $("editionsMatrix").addEventListener("focusout", (event) => {
   if (!event.target.matches(".edition-source-select")) return;
   window.setTimeout(() => {
     if (document.activeElement?.matches("#editionsMatrix .edition-source-select")) return;
+    if (hasOpenEditionMenu()) {
+      editionsMatrixRenderDeferred = true;
+      return;
+    }
     if (currentView !== "detail" || !currentBookDetail) return;
     renderEditionsMatrix(
       currentBookDetail,
@@ -469,6 +473,7 @@ function renderAmazonLoginState() {
   const hasProfile = Boolean(amazonStatus?.has_profile);
   const profileLabel = hasProfile ? "Có hồ sơ Chrome đã lưu" : "Chưa đăng nhập";
   const loginRequired = !hasProfile || failed || amazonLoginRequired || Boolean(amazonLoginError);
+  const alreadyLoggedIn = hasProfile && !loginRequired;
   const busyLabel = stopping ? "Đang dừng đăng nhập" : "Đang chờ đăng nhập";
   const statusMessage = busy
     ? stopping
@@ -492,8 +497,14 @@ function renderAmazonLoginState() {
   }
   $("retryAmazonLoginBtn").hidden = busy || !failed || !job.request?.domain;
   $("amazonLoginBtn").hidden = busy || !loginRequired;
-  for (const id of ["amazonLoginBtn", "setLoginAmazonJpBtn", "shelfEmptyLoginBtn"]) {
+  for (const id of ["amazonLoginBtn", "shelfEmptyLoginBtn"]) {
     if ($(id)) $(id).disabled = busy || amazonLibraryPending;
+  }
+  for (const id of ["setLoginAmazonJpBtn", "setLoginAmazonComBtn"]) {
+    const button = $(id);
+    if (!button) continue;
+    button.disabled = busy || amazonLibraryPending || alreadyLoggedIn;
+    button.title = alreadyLoggedIn ? "Đã đăng nhập Amazon" : "";
   }
   $("amazonLibraryBtn").disabled = busy || amazonLibraryPending;
   if ($("shelfEmptySyncBtn")) $("shelfEmptySyncBtn").disabled = busy || amazonLibraryPending;
@@ -851,8 +862,19 @@ function renderBatchQueue() {
 
   const status = batchQueueState.status || "idle";
   const counts = batchQueueState.counts || {};
+  const completedCount = Number(counts.completed || 0);
+  const failedCount = Number(counts.failed || 0);
   const todayCount = Number(batchQueueState.today_captured_books?.count || 0);
   const safeLimit = Number(batchQueueState.safe_daily_limit || 3);
+
+  const idlePill =
+    completedCount === 0 && failedCount > 0
+      ? ["Thất bại", "failed"]
+      : completedCount > 0 && failedCount > 0
+      ? ["Xong một phần", "stopped"]
+      : completedCount > 0
+      ? ["Hoàn tất", "completed"]
+      : ["Đang chờ", "muted"];
 
   const pillMap = {
     running: ["Đang chạy", "running"],
@@ -860,15 +882,15 @@ function renderBatchQueue() {
     paused_auth: ["Cần đăng nhập Amazon", "failed"],
     paused_restart: ["Chờ tiếp tục", "stopped"],
     paused_user: ["Đã tạm dừng", "stopped"],
-    idle: ["Hoàn tất", "completed"]
+    idle: idlePill
   };
   const [pillText, pillCls] = pillMap[status] || ["Đang chờ", "muted"];
   $("batchQueueStatusPill").textContent = pillText;
   $("batchQueueStatusPill").className = `status-pill ${pillCls}`;
 
   $("batchQueueSummary").textContent =
-    `${counts.completed || 0}/${counts.total || items.length} hoàn tất` +
-    (counts.failed ? ` · ${counts.failed} lỗi` : "") +
+    `${completedCount}/${counts.total || items.length} hoàn tất` +
+    (failedCount ? ` · ${failedCount} lỗi` : "") +
     ` · Đã tải hôm nay: ${todayCount}/${safeLimit} cuốn`;
 
   const noticeEl = $("batchQueueNotice");
@@ -885,7 +907,14 @@ function renderBatchQueue() {
     !batchQueueState.has_resumable_items || status === "paused_auth" || status === "running";
   $("batchQueueLoginBtn").hidden = status !== "paused_auth";
   $("batchQueueStopBtn").hidden = status !== "running";
-  $("batchQueueClearBtn").hidden = (counts.completed || 0) + (counts.failed || 0) === 0;
+  const clearBtn = $("batchQueueClearBtn");
+  clearBtn.hidden = completedCount + failedCount === 0;
+  clearBtn.textContent =
+    completedCount === 0 && failedCount > 0
+      ? "Xóa mục lỗi"
+      : completedCount > 0 && failedCount > 0
+      ? "Xóa mục đã xong / lỗi"
+      : "Xóa mục đã xong";
 
   const itemStatusMap = {
     queued: ["Đang chờ", "muted"],
@@ -1014,6 +1043,34 @@ async function selectBook(bookId) {
   await refreshCurrentBook().catch(() => {});
 }
 
+function syncBookSummaryIntoSidebar(detail) {
+  if (!detail?.book_id) return;
+  const idx = books.findIndex((item) => item.book_id === detail.book_id);
+  if (idx < 0) return;
+  const prev = books[idx];
+  const prevJobStatus = prev.latest_job?.status || null;
+  const nextJobStatus = detail.latest_job?.status || null;
+  const prevExports = prev.exports?.length || 0;
+  const nextExports = detail.exports?.length || 0;
+  const changed =
+    prev.title !== detail.title ||
+    prev.page_count !== detail.page_count ||
+    prev.capture_state !== detail.capture_state ||
+    prevJobStatus !== nextJobStatus ||
+    prevExports !== nextExports;
+  books[idx] = {
+    ...prev,
+    title: detail.title,
+    page_count: detail.page_count,
+    capture_state: detail.capture_state,
+    exports: detail.exports,
+    latest_job: detail.latest_job
+  };
+  if (changed) {
+    renderSidebar();
+  }
+}
+
 async function refreshCurrentBook() {
   if (!currentBookId) return;
   const requestedBookId = currentBookId;
@@ -1021,6 +1078,7 @@ async function refreshCurrentBook() {
     const detail = await api(`/api/books/${encodeURIComponent(requestedBookId)}`);
     if (requestedBookId !== currentBookId) return;
     currentBookDetail = detail;
+    syncBookSummaryIntoSidebar(detail);
     if (currentView === "detail") {
       renderDetailView();
     }
@@ -1150,8 +1208,12 @@ function renderDetailView() {
   const sourceSelectIsActive = document.activeElement?.matches(
     "#editionsMatrix .edition-source-select"
   );
-  if (!translationPanelVisible && !sourceSelectIsActive) {
+  const editionMenuIsOpen = hasOpenEditionMenu();
+  if (!translationPanelVisible && !sourceSelectIsActive && !editionMenuIsOpen) {
+    editionsMatrixRenderDeferred = false;
     renderEditionsMatrix(b, isRunning);
+  } else if (editionMenuIsOpen) {
+    editionsMatrixRenderDeferred = true;
   }
   updateMissingAiBanner();
 }
@@ -1203,12 +1265,37 @@ function renderJobBanner(job) {
 const openEditionHistoryKeys = new Set();
 let activeEditionMenu = null;
 let editionMenuGlobalListenersBound = false;
+let editionsMatrixRenderDeferred = false;
+let deferredEditionsFlushTimer = null;
 
-function closeActiveEditionMenu() {
+function hasOpenEditionMenu() {
+  return Boolean(
+    activeEditionMenu && $("editionsMatrix")?.contains(activeEditionMenu.trigger)
+  );
+}
+
+function flushDeferredEditionsMatrix() {
+  if (!editionsMatrixRenderDeferred) return;
+  editionsMatrixRenderDeferred = false;
+  if (deferredEditionsFlushTimer) {
+    window.clearTimeout(deferredEditionsFlushTimer);
+  }
+  deferredEditionsFlushTimer = window.setTimeout(() => {
+    deferredEditionsFlushTimer = null;
+    if (hasOpenEditionMenu()) return;
+    if (currentView !== "detail" || !currentBookDetail) return;
+    renderDetailView();
+  }, 0);
+}
+
+function closeActiveEditionMenu(flushDeferred = true) {
   if (!activeEditionMenu) return;
   activeEditionMenu.popover.hidden = true;
   activeEditionMenu.trigger.setAttribute("aria-expanded", "false");
   activeEditionMenu = null;
+  if (flushDeferred) {
+    flushDeferredEditionsMatrix();
+  }
 }
 
 function bindEditionMenuGlobalListeners() {
@@ -1226,11 +1313,14 @@ function bindEditionMenuGlobalListeners() {
     }
   });
   window.addEventListener("resize", closeActiveEditionMenu);
-  window.addEventListener("scroll", closeActiveEditionMenu, { capture: true });
+  window.addEventListener("scroll", (event) => {
+    if (activeEditionMenu?.popover.contains(event.target)) return;
+    closeActiveEditionMenu();
+  }, { capture: true });
 }
 
 function openEditionMenu(trigger, popover) {
-  closeActiveEditionMenu();
+  closeActiveEditionMenu(false);
   popover.hidden = false;
   const trigRect = trigger.getBoundingClientRect();
   const popRect = popover.getBoundingClientRect();
@@ -1258,7 +1348,12 @@ function renderEditionMoreMenu(label, itemsHtml) {
 }
 
 function renderEditionsMatrix(b, isRunning) {
-  closeActiveEditionMenu();
+  editionsMatrixRenderDeferred = false;
+  if (deferredEditionsFlushTimer) {
+    window.clearTimeout(deferredEditionsFlushTimer);
+    deferredEditionsFlushTimer = null;
+  }
+  closeActiveEditionMenu(false);
   const translationPanelBusy = Boolean(
     translationPanelState?.busy || translationPanelState?.loadingModels
   );
@@ -4017,11 +4112,19 @@ async function runSettingsStyleQuickTest() {
   }
 }
 
+function setSettingsSaveStatus(message = "", isError = false) {
+  const statusEl = $("settingsSaveStatus");
+  if (!statusEl) return;
+  statusEl.textContent = message;
+  statusEl.classList.toggle("is-error", Boolean(isError && message));
+}
+
 function closeSettingsModal() {
   const modal = $("settingsModal");
   if (modal.style.display === "none") return;
   modal.style.display = "none";
   modal.setAttribute("aria-hidden", "true");
+  setSettingsSaveStatus("");
   settingsModalDraft = null;
   const opener = settingsModalOpener;
   settingsModalOpener = null;
@@ -4073,6 +4176,7 @@ async function openSettingsModal(event, initialTab = "general") {
     if ($("advancedCompiledPromptOutput")) $("advancedCompiledPromptOutput").hidden = true;
     if ($("styleTestResult")) $("styleTestResult").hidden = true;
     if ($("styleTestStatus")) $("styleTestStatus").hidden = true;
+    setSettingsSaveStatus("");
     selectSettingsTab(initialTab);
 
     modal.style.display = "flex";
@@ -4118,11 +4222,20 @@ $("setDefaultTranslationStyle")?.addEventListener("change", (event) => {
   renderDraftStylesList();
   renderDraftStyleEditor();
 });
-$("addCustomStyleBtn")?.addEventListener("click", () => createDraftCustomStyle(null));
-$("duplicateStyleBtn")?.addEventListener("click", () => createDraftCustomStyle(getDraftSelectedStyle()));
+$("settingsModal")?.querySelector(".settings-modal-body")?.addEventListener("input", () => setSettingsSaveStatus(""));
+$("settingsModal")?.querySelector(".settings-modal-body")?.addEventListener("change", () => setSettingsSaveStatus(""));
+$("addCustomStyleBtn")?.addEventListener("click", () => {
+  setSettingsSaveStatus("");
+  createDraftCustomStyle(null);
+});
+$("duplicateStyleBtn")?.addEventListener("click", () => {
+  setSettingsSaveStatus("");
+  createDraftCustomStyle(getDraftSelectedStyle());
+});
 $("setAsDefaultStyleBtn")?.addEventListener("click", () => {
   const st = getDraftSelectedStyle();
   if (!st || !settingsModalDraft) return;
+  setSettingsSaveStatus("");
   settingsModalDraft.defaultStyleId = st.id;
   syncDraftDefaultStyleSelect();
   renderDraftStylesList();
@@ -4132,6 +4245,7 @@ $("deleteStyleBtn")?.addEventListener("click", () => {
   const st = getDraftSelectedStyle();
   if (!st || st.is_builtin || !settingsModalDraft) return;
   if (!confirm(`Xóa phong cách "${st.name || "này"}"?`)) return;
+  setSettingsSaveStatus("");
   settingsModalDraft.styles = settingsModalDraft.styles.filter((item) => item.id !== st.id);
   if (settingsModalDraft.defaultStyleId === st.id) {
     settingsModalDraft.defaultStyleId = "auto";
@@ -4167,6 +4281,7 @@ $("setSystemPromptTemplate")?.addEventListener("input", (event) => {
 });
 $("resetSystemPromptBtn")?.addEventListener("click", () => {
   if (!settingsModalDraft) return;
+  setSettingsSaveStatus("");
   settingsModalDraft.systemPromptTemplate = "";
   renderAdvancedSystemPromptTab();
   if ($("advancedCompiledPromptOutput") && !$("advancedCompiledPromptOutput").hidden) {
@@ -4220,10 +4335,12 @@ $("bannerLoginGeminiBtn").addEventListener("click", () => triggerSubLogin("gemin
 $("bannerLoginChatgptBtn").addEventListener("click", () => triggerSubLogin("chatgpt_sub"));
 
 $("saveSettingsBtn").addEventListener("click", async () => {
+  const saveButton = $("saveSettingsBtn");
   try {
     let payloadStyles = [];
     let defaultStyleToSave = getDefaultTranslationStyle();
     let systemPromptToSave = settingsData?.system_prompt_template || "";
+    let nextSelectedStyleId = settingsModalDraft?.selectedStyleId || null;
     if (settingsModalDraft) {
       const invalidStyle = settingsModalDraft.styles.find(
         (st) => !st.is_builtin && !(st.name || "").trim()
@@ -4273,6 +4390,9 @@ $("saveSettingsBtn").addEventListener("click", async () => {
               defaultStyleToSave = finalId;
             }
           }
+          if (st.id === settingsModalDraft.selectedStyleId) {
+            nextSelectedStyleId = finalId;
+          }
           return {
             id: finalId,
             name: (st.name || "").trim(),
@@ -4283,6 +4403,8 @@ $("saveSettingsBtn").addEventListener("click", async () => {
         });
     }
 
+    if (saveButton) saveButton.disabled = true;
+    setSettingsSaveStatus("Đang lưu…");
     await api("/api/settings", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -4303,13 +4425,36 @@ $("saveSettingsBtn").addEventListener("click", async () => {
         system_prompt_template: systemPromptToSave
       })
     });
-    closeSettingsModal();
     await loadSettings();
+    if (settingsModalDraft) {
+      const refreshedStyles = getAllStyles().map((st) => ({ ...st }));
+      const refreshedDefaultId = getDefaultTranslationStyle();
+      const resolvedSelectedId =
+        nextSelectedStyleId && refreshedStyles.some((st) => st.id === nextSelectedStyleId)
+          ? nextSelectedStyleId
+          : (refreshedDefaultId !== "auto" && refreshedStyles.some((st) => st.id === refreshedDefaultId)
+              ? refreshedDefaultId
+              : (refreshedStyles[0]?.id || "natural"));
+      settingsModalDraft = {
+        styles: refreshedStyles,
+        defaultStyleId: refreshedDefaultId,
+        selectedStyleId: resolvedSelectedId,
+        systemPromptTemplate: settingsData?.system_prompt_template || ""
+      };
+      syncDraftDefaultStyleSelect();
+      renderDraftStylesList();
+      renderDraftStyleEditor();
+      renderAdvancedSystemPromptTab();
+    }
     if (currentView === "detail" && currentBookDetail) {
       renderCurrentEditionsMatrix();
     }
+    setSettingsSaveStatus("✅ Đã lưu cài đặt");
   } catch (err) {
+    setSettingsSaveStatus(err?.message || "Không thể lưu cài đặt", true);
     alert(err.message);
+  } finally {
+    if (saveButton) saveButton.disabled = false;
   }
 });
 
@@ -4317,6 +4462,9 @@ $("saveSettingsBtn").addEventListener("click", async () => {
 async function pollLoop() {
   try {
     await loadAmazonStatus();
+    const hasSidebarRunning = books.some((b) => b.latest_job?.status === "running");
+    let shouldReloadBooks = hasSidebarRunning;
+    let currentChanged = false;
     if (currentBookId) {
       const prevCount = currentBookDetail?.page_count || 0;
       const prevStatus = currentBookDetail?.latest_job?.status;
@@ -4325,13 +4473,18 @@ async function pollLoop() {
       const newCount = currentBookDetail?.page_count || 0;
       const newStatus = currentBookDetail?.latest_job?.status;
       const newExports = currentBookDetail?.exports?.length || 0;
-      if (newCount !== prevCount || newStatus !== prevStatus || newExports !== prevExports) {
-        const res = await api("/api/books");
-        books = res.books || [];
-        renderSidebar();
-        if (currentView === "reader") {
-          await loadPreviewData();
-        }
+      currentChanged =
+        newCount !== prevCount || newStatus !== prevStatus || newExports !== prevExports;
+      if (currentChanged) {
+        shouldReloadBooks = true;
+      }
+    }
+    if (shouldReloadBooks) {
+      const res = await api("/api/books");
+      books = res.books || [];
+      renderSidebar();
+      if (currentChanged && currentView === "reader") {
+        await loadPreviewData();
       }
     }
   } catch (_) {}

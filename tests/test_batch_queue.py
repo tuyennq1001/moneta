@@ -448,3 +448,86 @@ def test_batch_queue_api_endpoints_and_ui_elements(tmp_path: Path, monkeypatch) 
     stopped = client.post("/api/batch-queue/stop", json={"cancel_remaining": False})
     assert stopped.status_code == 200
     assert stopped.json()["status"] == "idle"
+
+
+def test_batch_queue_ui_idle_status_and_home_button() -> None:
+    import subprocess
+    from pathlib import Path
+
+    html = Path("kindle_export/static/index.html").read_text(encoding="utf-8")
+    assert 'id="navNewBookBtn"' in html and "🏠 Home" in html
+
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync("kindle_export/static/app.js", "utf8");
+const start = src.indexOf("function renderBatchQueue()");
+const end = src.indexOf("async function loadBooks(");
+const snippet = src.slice(start, end);
+
+const elements = {};
+for (const id of [
+  "batchQueueCard", "batchQueueStatusPill", "batchQueueSummary",
+  "batchQueueNotice", "batchQueueResumeBtn", "batchQueueLoginBtn",
+  "batchQueueStopBtn", "batchQueueClearBtn", "batchQueueList"
+]) {
+  elements[id] = { hidden: false, textContent: "", className: "", innerHTML: "" };
+}
+const ctx = {
+  $: (id) => elements[id],
+  escapeHtml: (s) => String(s || ""),
+  getLocalBookByAsin: () => null,
+  batchQueueState: null,
+};
+vm.runInNewContext(snippet + "; this._render = renderBatchQueue;", ctx);
+
+// Case 1: 0 completed, 4 failed -> failed pill + Xóa mục lỗi
+ctx.batchQueueState = {
+  status: "idle",
+  counts: { total: 4, completed: 0, failed: 4, paused: 0 },
+  today_captured_books: { count: 3 },
+  safe_daily_limit: 3,
+  items: [{ item_id: "1", asin: "A1", title: "Book 1", status: "failed", error: "err" }]
+};
+ctx._render();
+if (elements.batchQueueStatusPill.textContent !== "Thất bại" || elements.batchQueueStatusPill.className !== "status-pill failed") {
+  throw new Error("Expected failed pill, got " + JSON.stringify(elements.batchQueueStatusPill));
+}
+if (elements.batchQueueClearBtn.textContent !== "Xóa mục lỗi") {
+  throw new Error("Expected Xóa mục lỗi, got " + elements.batchQueueClearBtn.textContent);
+}
+
+// Case 2: 2 completed, 2 failed -> stopped pill + Xóa mục đã xong / lỗi
+ctx.batchQueueState = {
+  status: "idle",
+  counts: { total: 4, completed: 2, failed: 2, paused: 0 },
+  today_captured_books: { count: 3 },
+  safe_daily_limit: 3,
+  items: [{ item_id: "1", asin: "A1", title: "Book 1", status: "completed", message: "ok" }]
+};
+ctx._render();
+if (elements.batchQueueStatusPill.textContent !== "Xong một phần" || elements.batchQueueStatusPill.className !== "status-pill stopped") {
+  throw new Error("Expected stopped pill, got " + JSON.stringify(elements.batchQueueStatusPill));
+}
+if (elements.batchQueueClearBtn.textContent !== "Xóa mục đã xong / lỗi") {
+  throw new Error("Expected Xóa mục đã xong / lỗi, got " + elements.batchQueueClearBtn.textContent);
+}
+
+// Case 3: all completed -> completed pill + Xóa mục đã xong
+ctx.batchQueueState = {
+  status: "idle",
+  counts: { total: 2, completed: 2, failed: 0, paused: 0 },
+  today_captured_books: { count: 2 },
+  safe_daily_limit: 3,
+  items: [{ item_id: "1", asin: "A1", title: "Book 1", status: "completed", message: "ok" }]
+};
+ctx._render();
+if (elements.batchQueueStatusPill.textContent !== "Hoàn tất" || elements.batchQueueStatusPill.className !== "status-pill completed") {
+  throw new Error("Expected completed pill, got " + JSON.stringify(elements.batchQueueStatusPill));
+}
+if (elements.batchQueueClearBtn.textContent !== "Xóa mục đã xong") {
+  throw new Error("Expected Xóa mục đã xong, got " + elements.batchQueueClearBtn.textContent);
+}
+"""
+    run = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr + run.stdout
