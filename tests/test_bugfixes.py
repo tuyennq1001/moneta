@@ -609,3 +609,83 @@ def test_sample_reader_url_and_wait_diagnostics(tmp_path, monkeypatch):
             is_sample=True,
             expected_asin="B00C7PU87G",
         )
+
+
+def test_render_amazon_login_state_disables_settings_login_when_logged_in():
+    import subprocess
+    from pathlib import Path
+
+    app_js = (
+        Path(__file__).resolve().parents[1]
+        / "kindle_export"
+        / "static"
+        / "app.js"
+    ).read_text(encoding="utf-8")
+
+    start = app_js.index("function isAmazonLoginBusy()")
+    end = app_js.index("async function loadAmazonStatus()")
+    snippet = app_js[start:end]
+
+    node_script = f"""
+const vm = require("vm");
+const elements = new Map();
+function el(id) {{
+  if (!elements.has(id)) {{
+    elements.set(id, {{ id, hidden: false, disabled: false, textContent: "", className: "", title: "" }});
+  }}
+  return elements.get(id);
+}}
+const ctx = {{
+  $: (id) => el(id),
+  document: {{ querySelector: () => null }},
+  amazonLoginPending: false,
+  amazonStopPending: false,
+  amazonLibraryPending: false,
+  amazonLoginRequired: false,
+  amazonLoginError: "",
+  currentBookDetail: null,
+  amazonStatus: {{ has_profile: false, auth_job: null, browser_session: null }},
+}};
+vm.runInNewContext({snippet!r} + "; this._render = renderAmazonLoginState;", ctx);
+
+ctx._render();
+if (el("setLoginAmazonJpBtn").disabled !== false) {{
+  throw new Error("Expected setLoginAmazonJpBtn enabled when not logged in");
+}}
+
+ctx.amazonStatus = {{ has_profile: true, auth_job: null, browser_session: null }};
+ctx._render();
+if (el("setLoginAmazonJpBtn").disabled !== true) {{
+  throw new Error("Expected setLoginAmazonJpBtn disabled when already logged in");
+}}
+
+ctx.amazonLoginRequired = true;
+ctx._render();
+if (el("setLoginAmazonJpBtn").disabled !== false) {{
+  throw new Error("Expected setLoginAmazonJpBtn re-enabled when loginRequired is true");
+}}
+"""
+    run = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr + run.stdout
+
+
+def test_settings_save_keeps_modal_open_and_css_controls_aligned():
+    from pathlib import Path
+
+    static_dir = Path(__file__).resolve().parents[1] / "kindle_export" / "static"
+    css = (static_dir / "styles.css").read_text(encoding="utf-8")
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="settingsSaveStatus"' in html
+    assert ".translation-panel-fields .translation-style-select-row select" in css
+    assert "white-space: nowrap; flex-shrink: 0; height: 36px;" in css
+    assert "height: 36px;\n  min-height: 36px;" in css
+
+    save_start = app_js.index('$("saveSettingsBtn").addEventListener("click"')
+    save_end = app_js.index("// --- Reader", save_start) if "// --- Reader" in app_js[save_start:] else len(app_js)
+    save_block = app_js[save_start:save_end]
+    assert "closeSettingsModal()" not in save_block
+    assert 'setSettingsSaveStatus("✅ Đã lưu cài đặt")' in save_block
+    assert "syncDraftDefaultStyleSelect();" in save_block
+
