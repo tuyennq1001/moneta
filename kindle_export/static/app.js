@@ -663,11 +663,25 @@ function getShelfBookStatus(libBook) {
   return { localBook, queueItem, isDownloaded, badges };
 }
 
+function isShelfBookSample(libBook) {
+  if (!libBook) return false;
+  if (libBook.is_sample) return true;
+  const meta = `${libBook.resource_type || ""} ${libBook.origin_type || ""}`;
+  return /sample/i.test(meta);
+}
+
+function isShelfBookPersonalDoc(libBook) {
+  if (!libBook) return false;
+  if (libBook.is_personal_doc) return true;
+  const meta = `${libBook.resource_type || ""} ${libBook.origin_type || ""}`;
+  return /personal|pdoc/i.test(meta);
+}
+
 function getFilteredShelfBooks() {
   const libBooks = amazonStatus?.library?.books || [];
   const q = shelfSearchQuery.trim().toLowerCase();
   return libBooks.filter((b) => {
-    if (!shelfShowExtras && (b.is_sample || b.is_personal_doc)) return false;
+    if (!shelfShowExtras && (isShelfBookSample(b) || isShelfBookPersonalDoc(b))) return false;
     const status = getShelfBookStatus(b);
     if (shelfStatusFilter === "downloaded" && !status.isDownloaded) return false;
     if (shelfStatusFilter === "not_downloaded" && status.isDownloaded) return false;
@@ -743,7 +757,9 @@ function renderAmazonShelf() {
   toolbarEl.hidden = false;
   listEl.hidden = false;
 
-  const extrasCount = libBooks.filter((b) => b.is_sample || b.is_personal_doc).length;
+  const extrasCount = libBooks.filter(
+    (b) => isShelfBookSample(b) || isShelfBookPersonalDoc(b)
+  ).length;
   if ($("shelfHiddenExtrasCount")) {
     $("shelfHiddenExtrasCount").textContent =
       extrasCount > 0 && !shelfShowExtras ? `(đang ẩn ${extrasCount})` : "";
@@ -770,9 +786,11 @@ function renderAmazonShelf() {
       const safeAuthor = escapeHtml(b.author || "Chưa rõ tác giả");
       const coverUrl = b.cover_url && /^https:\/\//i.test(b.cover_url) ? escapeHtml(b.cover_url) : "";
       const initial = escapeHtml((b.title || asin).trim().slice(0, 1).toUpperCase() || "K");
-      const extraTag = b.is_sample
-        ? `<span class="shelf-tag">Đọc thử</span>`
-        : b.is_personal_doc
+      const isSample = isShelfBookSample(b);
+      const isPersonalDoc = isShelfBookPersonalDoc(b);
+      const extraTag = isSample
+        ? `<span class="shelf-tag sample">Đọc thử</span>`
+        : isPersonalDoc
         ? `<span class="shelf-tag">Tài liệu</span>`
         : "";
       const badgesHtml = badges

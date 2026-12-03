@@ -472,6 +472,30 @@ def _is_auth_redirect(url_str: str) -> bool:
     return any(p in u for p in ("/ap/signin", "/ap/mfa", "/ap/cvf", "/ap/register"))
 
 
+def apply_library_book_flags(entry: dict[str, Any]) -> dict[str, Any]:
+    origin_type = str(entry.get("origin_type") or entry.get("originType") or "").strip().upper()
+    resource_type = str(entry.get("resource_type") or entry.get("resourceType") or "").strip().upper()
+    is_sample = (
+        bool(entry.get("is_sample"))
+        or "SAMPLE" in origin_type
+        or "SAMPLE" in resource_type
+    )
+    is_personal_doc = (
+        bool(entry.get("is_personal_doc"))
+        or "PERSONAL" in origin_type
+        or "PDOC" in origin_type
+        or "PERSONAL" in resource_type
+        or "PDOC" in resource_type
+    )
+    return {
+        **entry,
+        "origin_type": origin_type,
+        "resource_type": resource_type,
+        "is_sample": is_sample,
+        "is_personal_doc": is_personal_doc,
+    }
+
+
 def _normalize_library_entry(raw: dict[str, Any], domain: str) -> dict[str, Any] | None:
     asin = str(raw.get("asin") or "").strip().upper()
     if not ASIN_RE.fullmatch(asin):
@@ -493,14 +517,8 @@ def _normalize_library_entry(raw: dict[str, Any], domain: str) -> dict[str, Any]
     if cover_url and not cover_url.startswith("https://"):
         cover_url = ""
 
-    origin_type = str(raw.get("origin_type") or raw.get("originType") or "").strip().upper()
-    resource_type = str(raw.get("resource_type") or raw.get("resourceType") or "").strip().upper()
-    is_sample = bool(raw.get("is_sample")) or origin_type == "SAMPLE" or resource_type == "SAMPLE"
-    is_personal_doc = (
-        bool(raw.get("is_personal_doc"))
-        or origin_type in ("PERSONAL_DOCUMENT", "PDOC")
-        or resource_type in ("PERSONAL_DOCUMENT", "PDOC")
-    )
+    flagged = apply_library_book_flags(raw)
+    origin_type = flagged["origin_type"]
     is_comic = bool(raw.get("is_comic") or raw.get("mangaOrComicAsin")) or origin_type == "COMICS"
 
     return {
@@ -510,9 +528,9 @@ def _normalize_library_entry(raw: dict[str, Any], domain: str) -> dict[str, Any]
         "cover_url": cover_url,
         "domain": domain,
         "origin_type": origin_type,
-        "resource_type": resource_type,
-        "is_sample": is_sample,
-        "is_personal_doc": is_personal_doc,
+        "resource_type": flagged["resource_type"],
+        "is_sample": flagged["is_sample"],
+        "is_personal_doc": flagged["is_personal_doc"],
         "is_comic": is_comic,
     }
 
@@ -1183,7 +1201,13 @@ def _rewind_to_book_beginning(
         first_pos = int(raw_first_pos) if raw_first_pos is not None else None
     except (TypeError, ValueError):
         first_pos = None
-    first_is_cover = first_pos == 0 or first_label in ("表紙", "cover", "bìa", "bia")
+    first_is_cover = first_pos == 0 or first_label in (
+        "表紙",
+        "cover",
+        "front cover",
+        "bìa",
+        "bia",
+    )
 
     toc_clicked = False
     prev_src = ""
@@ -1272,23 +1296,26 @@ def _rewind_to_book_beginning(
                 previous = _previous_page_control(page, effective_dir)
                 if previous is not None:
                     start_verified = _is_control_disabled(previous)
-                elif rewind_steps >= 2:
+                elif rewind_steps >= 1 or bool(before_src):
                     # Kindle often removes the Previous chevron at the first
                     # page instead of keeping it in the DOM with disabled=true.
-                    # A stable image after several successful reverse turns,
-                    # with a live Next control still present, confirms that boundary.
+                    # A stable image after reverse turn(s) (or at page 1 with a
+                    # rendered image) and a live Next control confirms the start.
                     next_page = _next_page_control(page, effective_dir)
                     start_verified = (
                         next_page is not None and not _is_control_disabled(next_page)
                     )
                     if start_verified and progress_cb:
+                        msg = (
+                            f"Đã xác minh đầu sách sau {rewind_steps} trang lùi "
+                            "(Kindle ẩn nút trang trước ở đầu sách)."
+                            if rewind_steps >= 1
+                            else "Đã xác minh đang ở đầu sách (Kindle ẩn nút trang trước ở đầu sách)."
+                        )
                         progress_cb(
                             {
                                 "phase": "autopilot_capture",
-                                "message": (
-                                    f"Đã xác minh đầu sách sau {rewind_steps} trang lùi "
-                                    "(Kindle ẩn nút trang trước ở đầu sách)."
-                                ),
+                                "message": msg,
                             }
                         )
                 break
