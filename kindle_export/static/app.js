@@ -5,6 +5,8 @@ let currentBookDetail = null;
 const sourceVersionSelections = new Map();
 let settingsData = null;
 let settingsModalOpener = null;
+let settingsModalDraft = null;
+let activeSettingsTab = "general";
 let amazonStatus = null;
 let amazonStatusRevision = 0;
 let amazonLoginPending = false;
@@ -28,11 +30,7 @@ const SPEED_HINTS = {
 const LANG_META = {
   vi: { icon: "🇻🇳", label: "Tiếng Việt" },
   en: { icon: "🇬🇧", label: "Tiếng Anh" },
-  ja: { icon: "🇯🇵", label: "Tiếng Nhật" },
-  zh: { icon: "🇨🇳", label: "Tiếng Trung" },
-  ko: { icon: "🇰🇷", label: "Tiếng Hàn" },
-  fr: { icon: "🇫🇷", label: "Tiếng Pháp" },
-  de: { icon: "🇩🇪", label: "Tiếng Đức" }
+  ja: { icon: "🇯🇵", label: "Tiếng Nhật" }
 };
 const SOURCE_VERSION_DATE_FORMATTER = new Intl.DateTimeFormat("vi-VN", {
   day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"
@@ -280,12 +278,121 @@ function confirmDailySafetyIfNeeded(rawInput) {
   );
 }
 
+const FALLBACK_BUILTIN_STYLES = [
+  {
+    id: "natural",
+    name: "Tự nhiên",
+    description: "Cân bằng, rõ nghĩa, phù hợp hầu hết sách phi hư cấu và tổng hợp.",
+    style_prompt: "Dùng câu văn tự nhiên, rõ nghĩa và trung thành với sắc thái của nguyên tác.",
+    examples: "",
+    is_builtin: true
+  },
+  {
+    id: "novel",
+    name: "Tiểu thuyết",
+    description: "Giữ giọng kể, nhịp văn, hội thoại và xưng hô nhất quán.",
+    style_prompt: "Giữ giọng kể, nhịp văn, hội thoại và cá tính nhân vật. Chọn cách xưng hô theo quan hệ nhân vật và giữ nhất quán xuyên suốt.",
+    examples: "",
+    is_builtin: true
+  },
+  {
+    id: "technical",
+    name: "Khoa học / kỹ thuật",
+    description: "Chính xác thuật ngữ, số liệu, công thức, đơn vị và cấu trúc bảng.",
+    style_prompt: "Ưu tiên độ chính xác. Giữ nguyên ý nghĩa thuật ngữ, số liệu, đơn vị, công thức, chú thích và cấu trúc bảng.",
+    examples: "",
+    is_builtin: true
+  },
+  {
+    id: "guide",
+    name: "Giáo trình / hướng dẫn",
+    description: "Câu văn mạch lạc, dễ làm theo, giữ đúng thứ tự thao tác và lưu ý.",
+    style_prompt: "Ưu tiên câu rõ, dễ làm theo. Giữ nguyên thứ tự thao tác, ví dụ, cảnh báo và quan hệ giữa các bước.",
+    examples: "",
+    is_builtin: true
+  }
+];
+
+function getAllStyles() {
+  return Array.isArray(settingsData?.translation_styles) && settingsData.translation_styles.length
+    ? settingsData.translation_styles
+    : FALLBACK_BUILTIN_STYLES;
+}
+
+function getDefaultTranslationStyle() {
+  return settingsData?.default_translation_style || "auto";
+}
+
+function getStyleDisplayName(styleId, fallbackName = "") {
+  if (!styleId) return fallbackName || "";
+  if (styleId === "auto") return "Tự động theo nội dung sách";
+  const matched = getAllStyles().find((style) => style.id === styleId);
+  return matched?.name || fallbackName || LANG_META[styleId]?.label || styleId;
+}
+
+function populateStyleSelect(selectEl, selectedValue, includeAuto = true) {
+  if (!selectEl) return;
+  const styles = getAllStyles();
+  const builtins = styles.filter((style) => style.is_builtin);
+  const customs = styles.filter((style) => !style.is_builtin);
+  const nodes = [];
+  if (includeAuto) {
+    nodes.push(new Option("Tự động theo nội dung sách", "auto"));
+  }
+  const addGroup = (label, items) => {
+    if (!items.length) return;
+    const group = document.createElement("optgroup");
+    group.label = label;
+    for (const style of items) {
+      group.append(new Option(style.name, style.id));
+    }
+    nodes.push(group);
+  };
+  addGroup("Mặc định", builtins);
+  addGroup("Tùy chỉnh", customs);
+  selectEl.replaceChildren(...nodes);
+  const desired = selectedValue || (includeAuto ? "auto" : "natural");
+  const validValues = new Set([
+    ...(includeAuto ? ["auto"] : []),
+    ...styles.map((style) => style.id)
+  ]);
+  selectEl.value = validValues.has(desired) ? desired : (includeAuto ? "auto" : "natural");
+}
+
+function renderStyleSelectOptionsHtml(selectedValue, includeAuto = true) {
+  const styles = getAllStyles();
+  const builtins = styles.filter((style) => style.is_builtin);
+  const customs = styles.filter((style) => !style.is_builtin);
+  const validValues = new Set([
+    ...(includeAuto ? ["auto"] : []),
+    ...styles.map((style) => style.id)
+  ]);
+  const chosen = validValues.has(selectedValue) ? selectedValue : (includeAuto ? "auto" : "natural");
+  const parts = [];
+  if (includeAuto) {
+    parts.push(`<option value="auto" ${chosen === "auto" ? "selected" : ""}>Tự động theo nội dung sách</option>`);
+  }
+  const renderGroup = (label, items) => {
+    if (!items.length) return "";
+    return `<optgroup label="${escapeHtml(label)}">` + items.map((style) =>
+      `<option value="${escapeHtml(style.id)}" ${chosen === style.id ? "selected" : ""}>${escapeHtml(style.name)}</option>`
+    ).join("") + "</optgroup>";
+  };
+  parts.push(renderGroup("Mặc định", builtins));
+  parts.push(renderGroup("Tùy chỉnh", customs));
+  return parts.join("");
+}
+
 async function loadSettings() {
   settingsData = await api("/api/settings");
   const defProv = settingsData.provider || "gemini_sub";
   if ($("autoProviderSelect")) $("autoProviderSelect").value = defProv;
   if ($("detailProviderSelect")) {
     $("detailProviderSelect").value = settingsData.translation_provider || defProv;
+  }
+  if ($("autoTranslationStyle")) {
+    const prevValue = $("autoTranslationStyle").dataset.userSelected || getDefaultTranslationStyle();
+    populateStyleSelect($("autoTranslationStyle"), prevValue, true);
   }
   selectedSpeedProfile = settingsData.capture_speed || "safe";
   syncSpeedProfileUI();
@@ -356,7 +463,7 @@ function renderAmazonLoginState() {
   }
   $("retryAmazonLoginBtn").hidden = busy || !failed || !job.request?.domain;
   $("amazonLoginBtn").hidden = busy || !loginRequired;
-  for (const id of ["amazonLoginBtn", "setLoginAmazonJpBtn", "setLoginAmazonComBtn"]) {
+  for (const id of ["amazonLoginBtn", "setLoginAmazonJpBtn"]) {
     $(id).disabled = busy || amazonLibraryPending;
   }
   $("amazonLibraryBtn").disabled = busy || amazonLibraryPending;
@@ -430,7 +537,7 @@ function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitForJob(job, onUpdate = () => {}) {
+async function waitForJobUpdates(job, onUpdate = () => {}) {
   let current = job;
   while (current?.status === "running") {
     onUpdate(current);
@@ -680,6 +787,9 @@ function renderDetailView() {
 }
 
 function renderJobBanner(job) {
+  const sidebarStatus = $("sidebarJobStatus");
+  sidebarStatus.hidden = job?.status !== "running";
+  sidebarStatus.textContent = job?.status === "running" ? (job.message || "Đang xử lý sách…") : "";
   const panel = $("jobPanel");
   if (!job) {
     panel.style.display = "none";
@@ -720,11 +830,65 @@ function renderJobBanner(job) {
   $("jobLogs").textContent = (job.logs || []).join("\n");
 }
 
-function renderEditionsMatrix(b, isRunning) {
-  const historyOpenState = new Map(
-    [...$("editionsMatrix").querySelectorAll(".edition-history[data-history-key]")]
-      .map((details) => [details.dataset.historyKey, details.open])
+const openEditionHistoryKeys = new Set();
+let activeEditionMenu = null;
+let editionMenuGlobalListenersBound = false;
+
+function closeActiveEditionMenu() {
+  if (!activeEditionMenu) return;
+  activeEditionMenu.popover.hidden = true;
+  activeEditionMenu.trigger.setAttribute("aria-expanded", "false");
+  activeEditionMenu = null;
+}
+
+function bindEditionMenuGlobalListeners() {
+  if (editionMenuGlobalListenersBound) return;
+  editionMenuGlobalListenersBound = true;
+  document.addEventListener("click", (event) => {
+    if (!activeEditionMenu) return;
+    const { trigger, popover } = activeEditionMenu;
+    if (trigger.contains(event.target) || popover.contains(event.target)) return;
+    closeActiveEditionMenu();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      closeActiveEditionMenu();
+    }
+  });
+  window.addEventListener("resize", closeActiveEditionMenu);
+  window.addEventListener("scroll", closeActiveEditionMenu, { capture: true });
+}
+
+function openEditionMenu(trigger, popover) {
+  closeActiveEditionMenu();
+  popover.hidden = false;
+  const trigRect = trigger.getBoundingClientRect();
+  const popRect = popover.getBoundingClientRect();
+  const left = Math.min(
+    window.innerWidth - popRect.width - 8,
+    Math.max(8, trigRect.right - popRect.width)
   );
+  const top =
+    trigRect.bottom + 6 + popRect.height <= window.innerHeight - 8
+      ? trigRect.bottom + 6
+      : Math.max(8, trigRect.top - popRect.height - 6);
+  popover.style.left = `${left}px`;
+  popover.style.top = `${top}px`;
+  trigger.setAttribute("aria-expanded", "true");
+  activeEditionMenu = { trigger, popover };
+}
+
+function renderEditionMoreMenu(label, itemsHtml) {
+  if (!itemsHtml || !itemsHtml.trim()) return "";
+  return `
+    <div class="edition-more-menu">
+      <button type="button" class="btn btn-secondary btn-sm edition-more-trigger" aria-haspopup="menu" aria-expanded="false" aria-label="Thao tác khác cho ${escapeHtml(label)}" title="Thao tác khác">⋯</button>
+      <div class="edition-more-popover" role="menu" hidden>${itemsHtml}</div>
+    </div>`;
+}
+
+function renderEditionsMatrix(b, isRunning) {
+  closeActiveEditionMenu();
   const translationPanelBusy = Boolean(
     translationPanelState?.busy || translationPanelState?.loadingModels
   );
@@ -755,9 +919,12 @@ function renderEditionsMatrix(b, isRunning) {
   const legacyOriginals = (b.exports || []).filter((entry) =>
     /_original(?:-[a-z]{2,3})?\.epub$/i.test(entry.filename || "")
   );
-  const origTitle = srcLangName ? `📖 Bản gốc (${srcLangName})` : "📖 Bản gốc";
+  const origTitle = srcLangName
+    ? `📖 Bản gốc <span class="edition-lang-sub">(${escapeHtml(srcLangName)})</span>`
+    : "📖 Bản gốc";
   let origStateHtml = "";
   let origActionsHtml = "";
+  let origMenuItems = "";
 
   if (origInfo.ready && isUnsafeCapture) {
     const dlUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(origInfo.filename)}`;
@@ -766,31 +933,31 @@ function renderEditionsMatrix(b, isRunning) {
       : b.capture_state === "unverified"
       ? "chưa xác minh phần đầu"
       : `${b.page_count} trang — chưa tới cuối sách`;
-    origStateHtml = `<span class="edition-state partial">⚠️ EPUB chưa đầy đủ (${detail})</span>`;
-    const captureAction = isAutopilot && b.asin
-      ? `<button type="button" class="btn btn-primary btn-sm ed-build-btn ed-capture-original-btn" data-mode="original" data-lang="vi" data-capture-original="1" data-resume-capture="1" ${isRunning || isAmazonLoginBusy() ? "disabled" : ""}>${b.capture_state === "partial" ? "▶ Lấy nốt trang" : "↻ Lấy lại từ Trang bìa"}</button>`
-      : "";
-    origActionsHtml = `
-      <button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="original">👁 Đọc thử</button>
-      <a class="btn btn-secondary btn-sm" href="${dlUrl}" download>⬇️ Tải EPUB hiện có</a>
-      ${captureAction}
-    `;
+    origStateHtml = `<div class="edition-status-main"><span class="edition-badge partial">⚠️ Chưa đầy đủ</span><span class="edition-state-detail">${detail}</span></div>`;
+    const previewBtn = `<button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="original">👁 Đọc thử</button>`;
+    if (isAutopilot && b.asin) {
+      const captureAction = `<button type="button" class="btn btn-primary btn-sm ed-build-btn ed-capture-original-btn" data-mode="original" data-lang="vi" data-capture-original="1" data-resume-capture="1" ${isRunning || isAmazonLoginBusy() ? "disabled" : ""}>${b.capture_state === "partial" ? "▶ Lấy nốt trang" : "↻ Lấy lại từ Trang bìa"}</button>`;
+      origActionsHtml = `${captureAction}${previewBtn}`;
+      origMenuItems = `<a class="edition-menu-item" role="menuitem" href="${dlUrl}" download>⬇️ Tải EPUB hiện có</a>`;
+    } else {
+      origActionsHtml = `<a class="btn btn-secondary btn-sm" href="${dlUrl}" download>⬇️ Tải EPUB hiện có</a>${previewBtn}`;
+    }
   } else if (origInfo.ready) {
     const dlUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(origInfo.filename)}`;
-    origStateHtml = `<span class="edition-state ready">✅ Đã xong (${origInfo.size_kb} KB)</span>`;
+    origStateHtml = `<div class="edition-status-main"><span class="edition-badge ready">✅ Đã xong</span><span class="edition-size">${origInfo.size_kb} KB</span></div>`;
     origActionsHtml = `
-      <button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="original">👁 Đọc thử</button>
       <a class="btn btn-primary btn-sm" href="${dlUrl}" download>⬇️ Lưu .EPUB</a>
-      <button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="original" data-lang="vi" data-force="1" title="Đóng gói lại file EPUB Bản gốc từ dữ liệu OCR đã có. File EPUB cũ sẽ bị ghi đè." ${isRunning || !aiReady ? "disabled" : ""}>↻ Tạo lại</button>
+      <button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="original">👁 Đọc thử</button>
     `;
+    origMenuItems = `<button type="button" class="edition-menu-item is-danger ed-build-btn" role="menuitem" data-mode="original" data-lang="vi" data-force="1" title="Đóng gói lại file EPUB Bản gốc từ dữ liệu OCR đã có. File EPUB cũ sẽ bị ghi đè." ${isRunning || !aiReady ? "disabled" : ""}>↻ Tạo lại</button>`;
   } else {
     origStateHtml = !hasPages
-      ? `<span class="edition-state">Chưa có trang Kindle — hãy lấy trang trước để tạo EPUB</span>`
+      ? `<div class="edition-status-main"><span class="edition-state">Chưa có trang Kindle — hãy lấy trang trước để tạo EPUB</span></div>`
       : legacyOriginals.length
-      ? `<span class="edition-state partial">⚠️ Có EPUB Bản gốc cũ chưa đối chiếu với OCR hiện tại</span>`
+      ? `<div class="edition-status-main"><span class="edition-badge partial">⚠️ Có bản cũ</span><span class="edition-state-detail">chưa đối chiếu OCR</span></div>`
       : isUnsafeCapture
-      ? `<span class="edition-state">Mới có ${b.page_count} trang (chưa đủ sách)</span>`
-      : `<span class="edition-state">Chưa tạo</span>`;
+      ? `<div class="edition-status-main"><span class="edition-state">Mới có ${b.page_count} trang (chưa đủ sách)</span></div>`
+      : `<div class="edition-status-main"><span class="edition-state">Chưa tạo</span></div>`;
     const createOrigLabel = isUnsafeCapture
       ? `Tạo bản tạm (${b.page_count} trang)`
       : "✨ Tạo Bản gốc";
@@ -805,8 +972,8 @@ function renderEditionsMatrix(b, isRunning) {
         ? "Cần xác minh lại từ Trang bìa"
         : `Mới có ${b.page_count} trang`;
       origStateHtml = legacyOriginals.length
-        ? `<span class="edition-state partial">⚠️ Có EPUB Bản gốc cũ; ${captureStatus.toLowerCase()}</span>`
-        : `<span class="edition-state partial">${captureStatus}</span>`;
+        ? `<div class="edition-status-main"><span class="edition-badge partial">⚠️ Có bản cũ</span><span class="edition-state-detail">${captureStatus.toLowerCase()}</span></div>`
+        : `<div class="edition-status-main"><span class="edition-badge partial">${captureStatus}</span></div>`;
       origActionsHtml = `
         <button type="button" class="btn btn-primary btn-sm ed-build-btn ed-capture-original-btn" data-mode="original" data-lang="vi" data-capture-original="1" data-resume-capture="1" title="${recapture ? "Lấy lại sách từ Trang bìa để xác minh đủ chương." : "Tiếp tục lấy các trang còn lại."}" ${isRunning || isAmazonLoginBusy() ? "disabled" : ""}>${captureLabel}</button>
       `;
@@ -825,33 +992,39 @@ function renderEditionsMatrix(b, isRunning) {
     }
   }
 
-  const legacyOriginalHistoryHtml = !origInfo.ready && legacyOriginals.length
-    ? `<details class="edition-history" data-history-key="original">
-        <summary>EPUB Bản gốc đã xuất trước đây (${legacyOriginals.length})</summary>
-        <div class="edition-history-list">
-          ${legacyOriginals.map((entry) => {
-            const filename = encodeURIComponent(entry.filename);
-            return `
-              <div class="edition-history-item">
-                <span>${escapeHtml(entry.filename)}</span>
-                <a class="btn btn-secondary btn-sm" href="/api/books/${encodeURIComponent(b.book_id)}/exports/${filename}" download>⬇️ Tải EPUB cũ</a>
-              </div>
-            `;
-          }).join("")}
-        </div>
-      </details>`
-    : "";
+  const origHistoryKey = `${b.book_id}:original`;
+  const origHistoryOpen = openEditionHistoryKeys.has(origHistoryKey);
+  if (!origInfo.ready && legacyOriginals.length) {
+    origStateHtml += `
+      <button type="button" class="edition-history-toggle" data-history-toggle="original" aria-expanded="${origHistoryOpen ? "true" : "false"}">
+        EPUB Bản gốc đã xuất trước đây (${legacyOriginals.length}) <span class="edition-history-caret">${origHistoryOpen ? "▴" : "▾"}</span>
+      </button>`;
+  }
 
   if (ocrPending) {
     const resumeOcrButton = `<button type="button" class="btn btn-primary btn-sm ed-resume-ocr-btn" ${isRunning || !aiReady ? "disabled" : ""} title="Dùng lại ảnh đã chụp và OCR tiếp từ các trang còn thiếu.">▶ Tiếp tục OCR</button>`;
-    origStateHtml = `<span class="edition-state partial">OCR xong ${Number(b.ocr_done_count || 0)}/${b.page_count} trang</span>`;
+    origStateHtml = `<div class="edition-status-main"><span class="edition-badge partial">OCR ${Number(b.ocr_done_count || 0)}/${b.page_count} trang</span></div>`;
+    if (!origInfo.ready && legacyOriginals.length) {
+      origStateHtml += `
+        <button type="button" class="edition-history-toggle" data-history-toggle="original" aria-expanded="${origHistoryOpen ? "true" : "false"}">
+          EPUB Bản gốc đã xuất trước đây (${legacyOriginals.length}) <span class="edition-history-caret">${origHistoryOpen ? "▴" : "▾"}</span>
+        </button>`;
+    }
     if (origInfo.ready || isUnsafeCapture) {
-      origActionsHtml += resumeOcrButton;
+      const dlUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(origInfo.filename)}`;
+      const previewBtn = `<button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="original">👁 Đọc thử</button>`;
+      origActionsHtml = `${resumeOcrButton}${previewBtn}`;
+      const extraOrigItems = [];
+      if (origInfo.ready) {
+        extraOrigItems.push(`<a class="edition-menu-item" role="menuitem" href="${dlUrl}" download>⬇️ Lưu .EPUB</a>`);
+      }
+      if (origMenuItems) extraOrigItems.push(origMenuItems);
+      origMenuItems = extraOrigItems.join("");
     } else {
       origActionsHtml = resumeOcrButton;
     }
   }
-  origActionsHtml += legacyOriginalHistoryHtml;
+  origActionsHtml += renderEditionMoreMenu("Bản gốc", origMenuItems);
 
   const currentSource = usableSourceVersions.find((version) => version.is_current) ||
     usableSourceVersions[0];
@@ -866,6 +1039,31 @@ function renderEditionsMatrix(b, isRunning) {
       <td class="edition-action-cell"><div class="edition-action-list">${origActionsHtml}</div></td>
     </tr>
   `);
+  if (!origInfo.ready && legacyOriginals.length && origHistoryOpen) {
+    rows.push(`
+      <tr class="edition-table-panel-row edition-history-row">
+        <td colspan="4">
+          <div class="edition-history-panel">
+            <div class="edition-history-panel-head">
+              <strong>EPUB Bản gốc đã xuất trước đây (${legacyOriginals.length})</strong>
+              <button type="button" class="btn btn-secondary btn-sm" data-history-toggle="original">Đóng</button>
+            </div>
+            <div class="edition-history-list">
+              ${legacyOriginals.map((entry) => {
+                const filename = encodeURIComponent(entry.filename);
+                return `
+                  <div class="edition-history-item">
+                    <span>${escapeHtml(entry.filename)}</span>
+                    <a class="btn btn-secondary btn-sm" href="/api/books/${encodeURIComponent(b.book_id)}/exports/${filename}" download>⬇️ Tải EPUB cũ</a>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </div>
+        </td>
+      </tr>
+    `);
+  }
 
   // Keep every target visible because each row can use a different source version.
   // The selected source may differ per target language, so don't hide the
@@ -915,6 +1113,24 @@ function renderEditionsMatrix(b, isRunning) {
     const advancedOpen = translationPanelState?.bookId === b.book_id &&
       translationPanelState.targetLang === code;
     const advancedForce = Boolean(info.ready && !info.partial);
+    const latestRun = (b.translation_runs || [])
+      .filter((run) => run.target_lang === code)
+      .sort((a, c) => String(c.updated_at || "").localeCompare(String(a.updated_at || "")))[0];
+    const incompleteRun = latestRun && ["stopped", "failed", "preview_ready"].includes(latestRun.status)
+      ? latestRun
+      : null;
+
+    const advancedMenuItem = `
+      <button type="button" class="edition-menu-item" role="menuitem" data-translation-advanced-btn="${code}" data-force="${advancedForce ? "1" : "0"}" ${translationPanelBusy || !canUseSelectedSource || isRunning ? "disabled" : ""}>
+        ${advancedOpen ? "✕ Đóng dịch nâng cao" : "⚙ Dịch nâng cao"}
+      </button>`;
+    const resumeMenuItem = incompleteRun && !isRunning
+      ? `<button type="button" class="edition-menu-item ed-resume-translation-btn" role="menuitem" data-translation-id="${escapeHtml(incompleteRun.translation_id)}">▶ Tiếp tục lượt dịch</button>`
+      : "";
+    const rerunMenuItem = info.ready || info.partial
+      ? `<button type="button" class="edition-menu-item is-danger ed-build-btn" role="menuitem" data-mode="translated" data-lang="${code}" data-force="1" ${!canUseSelectedSource || isRunning || !aiReady ? "disabled" : ""}>↻ Dịch lại từ đầu</button>`
+      : "";
+    const menuSections = [];
 
     if (
       info.partial &&
@@ -924,104 +1140,95 @@ function renderEditionsMatrix(b, isRunning) {
     ) {
       const pd = info.partial;
       const prog = pd.total ? `${pd.done}/${pd.total} cụm` : `${pd.done} cụm`;
-      const oldNote = info.ready ? " — đang có bản dịch cũ" : "";
-      stateHtml = `<span class="edition-state partial">⏸ Dịch dở ${prog}${oldNote}</span>`;
-      const dlOld = info.ready
-        ? `<a class="btn btn-secondary btn-sm" href="/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(info.filename)}" download title="Tải bản dịch cũ (hoàn chỉnh)">⬇️ Bản cũ</a>`
-        : "";
+      const oldNote = info.ready ? `<span class="edition-state-detail">Có bản cũ</span>` : "";
+      stateHtml = `<div class="edition-status-main"><span class="edition-badge partial">⏸ Dịch dở ${prog}</span>${oldNote}</div>`;
       actionsHtml = `
-        <button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="${code}" title="Xem phần đã dịch xong">👁 Đọc thử</button>
-        ${dlOld}
         <button type="button" class="btn btn-primary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="0" title="Tiếp tục từ các cụm đã lưu của EPUB Bản gốc đang chọn." ${!canUseSelectedSource || !aiReady ? "disabled" : ""}>▶ Tiếp tục dịch</button>
+        <button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="${code}" title="Xem phần đã dịch xong">👁 Đọc thử</button>
       `;
+      const primaryGroup = [];
+      if (info.ready) {
+        primaryGroup.push(`<a class="edition-menu-item" role="menuitem" href="/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(info.filename)}" download title="Tải bản dịch cũ (hoàn chỉnh)">⬇️ Tải bản cũ</a>`);
+      }
+      primaryGroup.push(advancedMenuItem);
+      if (resumeMenuItem) primaryGroup.push(resumeMenuItem);
+      menuSections.push(primaryGroup.join(""));
+      if (rerunMenuItem) menuSections.push(rerunMenuItem);
     } else if (info.ready && isUnsafeCapture && !translationSourceReady) {
       const dlUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(info.filename)}`;
-      stateHtml = `<span class="edition-state partial">⚠️ EPUB đang có được tạo trước khi xác minh đủ sách</span>`;
+      stateHtml = `<div class="edition-status-main"><span class="edition-badge partial">⚠️ Tạo trước xác minh</span></div>`;
       actionsHtml = `<a class="btn btn-secondary btn-sm" href="${dlUrl}" download>⬇️ Tải EPUB hiện có</a>`;
+      menuSections.push(advancedMenuItem);
+      if (rerunMenuItem) menuSections.push(rerunMenuItem);
     } else if (info.ready && (!isAutopilot || !isPartialCapture || translationSourceReady)) {
       const dlUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(info.filename)}`;
-      stateHtml = `<span class="edition-state ready">✅ Đã xong (${info.size_kb} KB)</span>`;
+      stateHtml = `<div class="edition-status-main"><span class="edition-badge ready">✅ Đã xong</span><span class="edition-size">${info.size_kb} KB</span></div>`;
       actionsHtml = `
-        <button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="${code}">👁 Đọc thử</button>
         <a class="btn btn-primary btn-sm" href="${dlUrl}" download>⬇️ Lưu .EPUB</a>
+        <button type="button" class="btn btn-secondary btn-sm ed-preview-btn" data-rmode="${code}">👁 Đọc thử</button>
       `;
+      const primaryGroup = [advancedMenuItem];
+      if (resumeMenuItem) primaryGroup.push(resumeMenuItem);
+      menuSections.push(primaryGroup.join(""));
+      if (rerunMenuItem) menuSections.push(rerunMenuItem);
     } else {
       if (info.partial) {
         const progress = info.partial.total
           ? `${info.partial.done}/${info.partial.total} cụm`
           : `${info.partial.done} cụm`;
-        stateHtml = `<span class="edition-state partial">Có bản dịch dở (${progress}). Chọn EPUB Bản gốc tương ứng để tiếp tục.</span>`;
+        stateHtml = `<div class="edition-status-main"><span class="edition-badge partial">Dịch dở ${progress}</span><span class="edition-state-detail">Chọn EPUB Bản gốc tương ứng để tiếp tục.</span></div>`;
       } else if (!translationSourceReady) {
-        stateHtml = `<span class="edition-state">Cần tạo EPUB Bản gốc trước khi dịch</span>`;
+        stateHtml = `<div class="edition-status-main"><span class="edition-state">Cần tạo EPUB Bản gốc trước khi dịch</span></div>`;
       } else if (!defaultSource) {
-        stateHtml = `<span class="edition-state">${requiresSourceChoice ? "Nguồn của bản dịch cũ không còn trong danh sách" : "Chọn một nguồn hoàn chỉnh để dịch"}</span>`;
+        stateHtml = `<div class="edition-status-main"><span class="edition-state">${requiresSourceChoice ? "Nguồn của bản dịch cũ không còn trong danh sách" : "Chọn một nguồn hoàn chỉnh để dịch"}</span></div>`;
       } else if (sourceMatchesTarget) {
-        stateHtml = `<span class="edition-state">Nguồn đang chọn là ${escapeHtml(meta.label.toLowerCase())}, không cần dịch</span>`;
+        stateHtml = `<div class="edition-status-main"><span class="edition-state">Nguồn đang chọn là ${escapeHtml(meta.label.toLowerCase())}, không cần dịch</span></div>`;
       } else {
-        stateHtml = `<span class="edition-state">Chưa dịch</span>`;
+        stateHtml = `<div class="edition-status-main"><span class="edition-state">Chưa dịch</span></div>`;
       }
       const btnClass = code === "vi" ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm";
       const disabledAttr = !canUseSelectedSource || isRunning || !aiReady ? "disabled" : "";
-      actionsHtml = `
-        <button type="button" class="${btnClass} ed-build-btn" data-mode="translated" data-lang="${code}" data-force="0" ${disabledAttr}>✨ Dịch ${meta.label}</button>
-      `;
+      const advancedBtn = `
+        <button type="button" class="btn btn-secondary btn-sm" data-translation-advanced-btn="${code}" data-force="${advancedForce ? "1" : "0"}" ${translationPanelBusy || !canUseSelectedSource || isRunning ? "disabled" : ""}>
+          ${advancedOpen ? "Đóng nâng cao" : "⚙ Nâng cao"}
+        </button>`;
+      if (incompleteRun && !isRunning) {
+        actionsHtml = `
+          <button type="button" class="btn btn-primary btn-sm ed-resume-translation-btn" data-translation-id="${escapeHtml(incompleteRun.translation_id)}">▶ Tiếp tục lượt dịch</button>
+          ${advancedBtn}
+        `;
+        menuSections.push(`<button type="button" class="edition-menu-item ed-build-btn" role="menuitem" data-mode="translated" data-lang="${code}" data-force="0" ${disabledAttr}>✨ Dịch mới ${meta.label}</button>`);
+        if (rerunMenuItem) menuSections.push(rerunMenuItem);
+      } else {
+        actionsHtml = `
+          <button type="button" class="${btnClass} ed-build-btn" data-mode="translated" data-lang="${code}" data-force="0" ${disabledAttr}>✨ Dịch ${meta.label}</button>
+          ${advancedBtn}
+        `;
+        if (rerunMenuItem) menuSections.push(rerunMenuItem);
+      }
     }
 
+    const menuItemsHtml = menuSections
+      .filter((section) => section && section.trim())
+      .join('<div class="edition-menu-divider" role="separator"></div>');
+    actionsHtml = `${actionsHtml}${renderEditionMoreMenu(meta.label, menuItemsHtml)}`;
+
     const historyEntries = info.history || [];
-    const incompleteRun = (b.translation_runs || [])
-      .filter((run) => run.target_lang === code && ["stopped", "failed", "preview_ready"].includes(run.status))
-      .sort((a, c) => String(c.updated_at || "").localeCompare(String(a.updated_at || "")))[0];
-    if (incompleteRun && !isRunning) {
-      actionsHtml = `
-        <button type="button" class="btn btn-secondary btn-sm ed-resume-translation-btn" data-translation-id="${escapeHtml(incompleteRun.translation_id)}">▶ Tiếp tục lượt dịch</button>
-        ${actionsHtml}
-      `;
-    }
-    const rerunAction = info.ready || info.partial
-      ? `<button type="button" class="btn btn-secondary btn-sm ed-build-btn" data-mode="translated" data-lang="${code}" data-force="1" ${!canUseSelectedSource || isRunning || !aiReady ? "disabled" : ""}>↻ Dịch lại từ đầu</button>`
-      : "";
-    const advancedAction = `
-      <button type="button" class="btn btn-secondary btn-sm" data-translation-advanced-btn="${code}" data-force="${advancedForce ? "1" : "0"}" ${translationPanelBusy || !canUseSelectedSource || isRunning ? "disabled" : ""}>
-        ${advancedOpen ? "Đóng nâng cao" : "⚙ Dịch nâng cao"}
-      </button>`;
-    const moreActions = rerunAction ? `
-      <details class="edition-more-menu">
-        <summary aria-label="Thao tác khác cho ${meta.label}" title="Thao tác khác">⋯</summary>
-        <div class="edition-more-content">
-          ${rerunAction}
-        </div>
-      </details>` : "";
-    actionsHtml = `${actionsHtml}${advancedAction}${moreActions}`;
-    const historyHtml = historyEntries.length > (info.ready ? 1 : 0)
-      ? `
-        <details class="edition-history" data-history-key="translation-${code}">
-          <summary>${info.ready ? "Lịch sử bản dịch" : "EPUB đã xuất trước đây"} (${historyEntries.length})</summary>
-          <div class="edition-history-list">
-            ${historyEntries.map((entry, index) => {
-              const stamp = typeof entry.updated_at === "number"
-                ? new Date(entry.updated_at * 1000).toLocaleString()
-                : new Date(entry.updated_at).toLocaleString();
-              const styleLabel = LANG_META[entry.style]?.label || entry.style || "";
-              const sourceLabel = entry.source_version_label ? `Nguồn: ${entry.source_version_label}` : "";
-              const details = [entry.model, styleLabel, sourceLabel].filter(Boolean).join(" · ");
-              const downloadUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(entry.filename)}`;
-              return `
-                <div class="edition-history-item">
-                  <span>Bản ${historyEntries.length - index} · ${stamp}${details ? `<br><span class="muted-text">${escapeHtml(details)}</span>` : ""}</span>
-                  <a class="btn btn-secondary btn-sm" href="${downloadUrl}" download>Tải EPUB</a>
-                </div>
-              `;
-            }).join("")}
-          </div>
-        </details>
-      `
-      : "";
+    const hasHistory = historyEntries.length > (info.ready ? 1 : 0);
+    const historyKey = `${b.book_id}:translation-${code}`;
+    const historyOpen = openEditionHistoryKeys.has(historyKey);
     if (sourceMatchesTarget && info.ready) {
       stateHtml += `<div class="edition-source-warning">Nguồn đang chọn cùng ngôn ngữ với đích; hãy chọn nguồn khác để dịch lại.</div>`;
     } else if (requiresSourceChoice && info.ready) {
       stateHtml += `<div class="edition-source-warning">Nguồn của bản dịch hiện tại không còn trong danh sách. Chọn nguồn để tạo bản dịch mới.</div>`;
     }
-    if (historyHtml) stateHtml += historyHtml;
+    if (hasHistory) {
+      const historyLabel = info.ready ? "Lịch sử bản dịch" : "EPUB đã xuất trước đây";
+      stateHtml += `
+        <button type="button" class="edition-history-toggle" data-history-toggle="translation-${code}" aria-expanded="${historyOpen ? "true" : "false"}">
+          ${historyLabel} (${historyEntries.length}) <span class="edition-history-caret">${historyOpen ? "▴" : "▾"}</span>
+        </button>`;
+    }
 
     rows.push(`
       <tr>
@@ -1031,6 +1238,38 @@ function renderEditionsMatrix(b, isRunning) {
         <td class="edition-action-cell"><div class="edition-action-list">${actionsHtml}</div></td>
       </tr>
     `);
+    if (hasHistory && historyOpen) {
+      const historyTitle = info.ready ? "Lịch sử bản dịch" : "EPUB đã xuất trước đây";
+      rows.push(`
+        <tr class="edition-table-panel-row edition-history-row">
+          <td colspan="4">
+            <div class="edition-history-panel">
+              <div class="edition-history-panel-head">
+                <strong>${historyTitle} · ${meta.icon} ${meta.label} (${historyEntries.length})</strong>
+                <button type="button" class="btn btn-secondary btn-sm" data-history-toggle="translation-${code}">Đóng</button>
+              </div>
+              <div class="edition-history-list">
+                ${historyEntries.map((entry, index) => {
+                  const stamp = typeof entry.updated_at === "number"
+                    ? new Date(entry.updated_at * 1000).toLocaleString()
+                    : new Date(entry.updated_at).toLocaleString();
+                  const styleLabel = entry.style ? (entry.style_name || getStyleDisplayName(entry.style)) : "";
+                  const sourceLabel = entry.source_version_label ? `Nguồn: ${entry.source_version_label}` : "";
+                  const details = [entry.model, styleLabel, sourceLabel].filter(Boolean).join(" · ");
+                  const downloadUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(entry.filename)}`;
+                  return `
+                    <div class="edition-history-item">
+                      <span><strong>Bản ${historyEntries.length - index}</strong> · ${stamp}${details ? `<br><span class="muted-text">${escapeHtml(details)}</span>` : ""}</span>
+                      <a class="btn btn-secondary btn-sm" href="${downloadUrl}" download>⬇️ Tải EPUB</a>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            </div>
+          </td>
+        </tr>
+      `);
+    }
     if (advancedOpen) {
       rows.push(`<tr class="edition-table-panel-row"><td colspan="4">${renderTranslationPanel(translationPanelState)}</td></tr>`);
     }
@@ -1043,10 +1282,34 @@ function renderEditionsMatrix(b, isRunning) {
       <tbody>${rows.join("")}</tbody>
     </table>`;
   editionsMatrix.scrollLeft = 0;
-  editionsMatrix.querySelectorAll(".edition-history[data-history-key]").forEach((details) => {
-    if (historyOpenState.has(details.dataset.historyKey)) {
-      details.open = historyOpenState.get(details.dataset.historyKey);
-    }
+  bindEditionMenuGlobalListeners();
+  editionsMatrix.querySelectorAll(".edition-more-trigger").forEach((trigger) => {
+    trigger.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const popover = trigger.parentElement?.querySelector(".edition-more-popover");
+      if (!popover) return;
+      if (activeEditionMenu?.trigger === trigger) {
+        closeActiveEditionMenu();
+      } else {
+        openEditionMenu(trigger, popover);
+      }
+    });
+  });
+  editionsMatrix.querySelectorAll(".edition-menu-item").forEach((item) => {
+    item.addEventListener("click", () => {
+      closeActiveEditionMenu();
+    });
+  });
+  editionsMatrix.querySelectorAll("[data-history-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = `${b.book_id}:${btn.dataset.historyToggle}`;
+      if (openEditionHistoryKeys.has(key)) {
+        openEditionHistoryKeys.delete(key);
+      } else {
+        openEditionHistoryKeys.add(key);
+      }
+      renderEditionsMatrix(b, isRunning);
+    });
   });
   editionsMatrix.querySelectorAll("[data-source-version]").forEach((select) => {
     select.addEventListener("change", () => {
@@ -1242,7 +1505,7 @@ async function ensureTranslatedReaderTitle(bookId, targetLang) {
       return;
     }
     const job = started.job || started;
-    const completed = await waitForJob(job, (current) => {
+    const completed = await waitForJobUpdates(job, (current) => {
       status.hidden = false;
       status.textContent = current?.message || "Đang dịch tên sách...";
     });
@@ -1326,6 +1589,7 @@ function renderReader() {
   $("readerCoverBtn").setAttribute("aria-label", `Xem bìa EPUB của ${previewData.title || previewData.book_id}`);
 
   const isRunning = currentBookDetail?.latest_job?.status === "running";
+  $("readerTocToggleBtn").hidden = previewData.active_mode === "images" || (previewData.chapters || []).length < 2;
   $("readerPartialPill").style.display = isRunning ? "inline-block" : "none";
 
   // Notice when partial
@@ -1468,7 +1732,7 @@ function renderReaderChapters(goToLastPage = false) {
     readerPageIdx = 0;
   }
 
-  if (chapters.length > 1) {
+  if (chapters.length > 1 && $("readerTocToggleBtn").getAttribute("aria-pressed") === "true") {
     $("readerTextShell").classList.remove("no-toc");
     tocEl.style.display = "flex";
     tocEl.innerHTML = chapters
@@ -1792,9 +2056,6 @@ $("amazonLoginBtn").addEventListener("click", () =>
 $("setLoginAmazonJpBtn").addEventListener("click", () =>
   triggerAmazonLogin("read.amazon.co.jp")
 );
-$("setLoginAmazonComBtn").addEventListener("click", () =>
-  triggerAmazonLogin("read.amazon.com")
-);
 $("retryAmazonLoginBtn").addEventListener("click", () => {
   const domain = amazonStatus?.auth_job?.request?.domain;
   if (domain) triggerAmazonLogin(domain);
@@ -1846,7 +2107,7 @@ $("amazonLibraryBtn").addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ domain })
     });
-    const finalJob = await waitForJob(job, (current) => {
+    const finalJob = await waitForJobUpdates(job, (current) => {
       if (current?.status === "running") {
         btn.textContent = "⏳ Đang quét...";
         $("autoLoginHint").textContent = current.message || "Đang quét thư viện Kindle…";
@@ -1908,7 +2169,10 @@ $("autoRunBtn").addEventListener("click", async () => {
           : null,
         translation_style: $("autoTranslationAdvanced").checked
           ? $("autoTranslationStyle").value
-          : "auto",
+          : getDefaultTranslationStyle(),
+        translation_notes: $("autoTranslationAdvanced").checked
+          ? ($("autoTranslationNotes")?.value || "")
+          : "",
         translation_preview_first:
           $("autoTranslationAdvanced").checked && $("autoTranslationPreview").checked,
         max_pages: Number($("autoMaxPages").value) || 1000,
@@ -2186,6 +2450,11 @@ document.querySelectorAll(".rmode-btn").forEach((btn) => {
   });
 });
 $("readerRefreshBtn").addEventListener("click", loadPreviewData);
+$("readerTocToggleBtn").addEventListener("click", () => {
+  const button = $("readerTocToggleBtn");
+  button.setAttribute("aria-pressed", button.getAttribute("aria-pressed") === "true" ? "false" : "true");
+  renderReaderChapters(false);
+});
 $("readerReplaceAllBtn").addEventListener("click", replaceAllInTranslation);
 $("readerAuditRepairBtn").addEventListener("click", auditRepairTranslation);
 $("readerLayoutBtn").addEventListener("click", () => {
@@ -2466,7 +2735,8 @@ async function triggerSimpleTranslation(targetLang, forceTranslate = false, sour
         target_lang: targetLang,
         provider,
         translate_model: null,
-        translation_style: "auto",
+        translation_style: currentBookDetail?.translation_style || getDefaultTranslationStyle(),
+        translation_notes: currentBookDetail?.translation_notes || "",
         force_translate: forceTranslate,
         source_version_id: sourceVersionId
       })
@@ -2502,13 +2772,11 @@ function renderTranslationPanel(state) {
     options.push("<option value=\"" + escapeHtml(configured) + "\" selected>" +
       escapeHtml(configured || "Mặc định của provider") + "</option>");
   }
-  const styles = [["auto", "Tự động theo nội dung sách"], ["natural", "Tự nhiên"],
-    ["novel", "Tiểu thuyết"], ["technical", "Khoa học / kỹ thuật"], ["guide", "Giáo trình / hướng dẫn"]];
   const language = LANG_META[state.targetLang]?.label || state.targetLang;
   const canRefreshModels = provider === "gemini_sub" || provider === "chatgpt_sub";
   return "<section class=\"translation-panel\" aria-label=\"Cài đặt dịch nâng cao\">" +
-    "<div class=\"translation-panel-head\"><div><strong>⚙️ Cài đặt dịch · " + escapeHtml(language) +
-    "</strong><p class=\"muted-text\">Chọn model và phong cách; có thể dịch thử trước khi dịch toàn bộ sách.</p></div>" +
+    "<div class=\"translation-panel-head\"><div><strong>Cài đặt dịch · " + escapeHtml(language) +
+    "</strong><p class=\"muted-text\">Chọn model, phong cách và ghi chú riêng cho cuốn sách; có thể dịch thử trước khi dịch toàn bộ.</p></div>" +
     "<button type=\"button\" class=\"btn btn-secondary btn-sm\" data-translation-action=\"close\" " +
     (state.busy ? "disabled" : "") + ">Thu gọn</button></div>" +
     "<div class=\"translation-panel-fields\"><div class=\"translation-model-field\"><label for=\"translationModel\">Model dịch</label>" +
@@ -2517,12 +2785,15 @@ function renderTranslationPanel(state) {
     escapeHtml(state.modelStatus || "") + "</small>" +
     (canRefreshModels ? "<button id=\"refreshTranslationModelsBtn\" type=\"button\" class=\"btn btn-secondary btn-sm\" " +
       "aria-label=\"Tải lại danh sách model\" " + (state.loadingModels ? "disabled" : "") + ">↻ Tải lại</button>" : "") +
-    "</div></div><label>Phong cách<select id=\"translationStyle\">" +
-    styles.map(([value, label]) => "<option value=\"" + value + "\" " +
-      (state.style === value ? "selected" : "") + ">" + label + "</option>").join("") +
-    "</select></label><label class=\"translation-advanced-check\"><input id=\"translationPreviewFirst\" " +
+    "</div></div><label>Phong cách<span class=\"translation-style-select-row\"><select id=\"translationStyle\">" +
+    renderStyleSelectOptionsHtml(state.style || getDefaultTranslationStyle(), true) +
+    "</select><button id=\"manageStylesFromPanelBtn\" type=\"button\" class=\"btn btn-secondary btn-sm\" title=\"Quản lý phong cách trong Cài đặt\" aria-label=\"Quản lý phong cách\">Tùy chỉnh</button></span></label>" +
+    "<label class=\"translation-advanced-check\"><input id=\"translationPreviewFirst\" " +
     "type=\"checkbox\" " + (state.previewFirst ? "checked" : "") +
     " /> Dịch thử trước khi dịch cả sách</label></div>" +
+    "<label class=\"translation-notes-field\">Ghi chú riêng cho cuốn này (tùy chọn)" +
+    "<textarea id=\"translationBookNotes\" rows=\"2\" placeholder=\"VD: Nhân vật chính xưng 'tôi' - 'cậu', bối cảnh lịch sử, quy tắc xưng hô...\" " +
+    (state.busy ? "disabled" : "") + ">" + escapeHtml(state.bookNotes || "") + "</textarea></label>" +
     "<section id=\"translationPanelPreview\" class=\"translation-panel-preview\" " +
     (state.hasPreview ? "" : "hidden") + " aria-live=\"polite\"><h4 id=\"translationPanelPreviewHeading\">Dịch thử</h4>" +
     "<div id=\"translationPanelPreviewBlocks\" class=\"translation-panel-preview-blocks\"></div></section>" +
@@ -2543,6 +2814,9 @@ function bindTranslationPanel(panel) {
   panel.querySelector("#refreshTranslationModelsBtn")?.addEventListener("click", () => {
     loadTranslationPanelModels(true);
   });
+  panel.querySelector("#manageStylesFromPanelBtn")?.addEventListener("click", (event) => {
+    openSettingsModal(event, "styles");
+  });
   panel.querySelector("#translationModel")?.addEventListener("change", (event) => {
     if (!translationPanelState) return;
     translationPanelState.model = event.currentTarget.value;
@@ -2557,6 +2831,12 @@ function bindTranslationPanel(panel) {
   panel.querySelector("#translationStyle")?.addEventListener("change", (event) => {
     if (!translationPanelState) return;
     translationPanelState.style = event.currentTarget.value;
+    invalidateTranslationPreview();
+    syncTranslationPanelControls();
+  });
+  panel.querySelector("#translationBookNotes")?.addEventListener("input", (event) => {
+    if (!translationPanelState) return;
+    translationPanelState.bookNotes = event.currentTarget.value;
     invalidateTranslationPreview();
     syncTranslationPanelControls();
   });
@@ -2663,7 +2943,8 @@ async function openTranslationPanel(targetLang = "vi", forceTranslate = false, p
     sourceVersionId,
     force: forceTranslate,
     model: preview?.model || getConfiguredTranslationModel(provider),
-    style: preview?.translation_style || "auto",
+    style: preview?.translation_style || currentBookDetail?.translation_style || getDefaultTranslationStyle(),
+    bookNotes: preview?.translation_notes ?? currentBookDetail?.translation_notes ?? "",
     previewFirst: Boolean(preview),
     translationId: previewContext?.translationId || null,
     resolvedStyle: preview?.resolved_translation_style || null,
@@ -2702,9 +2983,7 @@ function renderTranslationPreview(preview) {
     block.append(sourceTitle, sourceText, translatedTitle, translatedText);
     wrapper.append(block);
   }
-  const labels = { natural: "Tự nhiên", novel: "Tiểu thuyết", technical: "Khoa học / kỹ thuật",
-    guide: "Giáo trình / hướng dẫn" };
-  const styleLabel = labels[preview.resolved_translation_style] || preview.resolved_translation_style;
+  const styleLabel = preview.resolved_translation_style_name || getStyleDisplayName(preview.resolved_translation_style);
   $("translationPanelPreviewHeading").textContent = "Dịch thử · Phong cách: " + styleLabel;
   $("translationPanelPreview").hidden = false;
   if (translationPanelState) {
@@ -2745,7 +3024,8 @@ async function submitBookTranslation() {
     target_lang: state.targetLang,
     provider,
     translate_model: state.model || null,
-    translation_style: state.style || "auto",
+    translation_style: state.style || getDefaultTranslationStyle(),
+    translation_notes: state.bookNotes || "",
     resolved_translation_style: previewMode ? null : state.resolvedStyle,
     force_translate: state.force,
     translation_id: state.translationId,
@@ -2789,56 +3069,534 @@ async function submitBookTranslation() {
 }
 
 // Settings & Quick Status Chips
+const SETTINGS_TABS = [
+  ["general", "settingsTabGeneralBtn", "settingsTabGeneral"],
+  ["styles", "settingsTabStylesBtn", "settingsTabStyles"],
+  ["advanced", "settingsTabAdvancedBtn", "settingsTabAdvanced"]
+];
+
+function selectSettingsTab(tabKey) {
+  activeSettingsTab = SETTINGS_TABS.some(([key]) => key === tabKey) ? tabKey : "general";
+  for (const [key, btnId, panelId] of SETTINGS_TABS) {
+    const selected = key === activeSettingsTab;
+    $(btnId)?.setAttribute("aria-selected", String(selected));
+    const panel = $(panelId);
+    if (panel) panel.hidden = !selected;
+  }
+  if (activeSettingsTab === "styles" && $("compiledPromptDetails")?.open) {
+    refreshCompiledPromptPreview();
+  }
+}
+
+function getSystemPromptWarnings(template) {
+  const text = (template || "").trim();
+  if (!text) return [];
+  const warnings = [];
+  const checks = [
+    ["{{style_prompt}}", "Thiếu biến {{style_prompt}} — hướng dẫn của từng phong cách dịch sẽ không được đưa vào prompt."],
+    ["{{glossary}}", "Thiếu biến {{glossary}} — bảng thuật ngữ tự động sẽ không được áp dụng."],
+    ["{{target_lang}}", "Thiếu biến {{target_lang}} — AI có thể không biết rõ ngôn ngữ đích."],
+    ["{{book_notes}}", "Thiếu biến {{book_notes}} — ghi chú riêng theo từng cuốn sách sẽ bị bỏ qua."]
+  ];
+  for (const [token, message] of checks) {
+    if (!text.includes(token)) warnings.push(message);
+  }
+  const lowered = text.toLowerCase();
+  const hasJson = (lowered.includes("items") && lowered.includes("id")) || lowered.includes("json");
+  if (!hasJson) {
+    warnings.push("Không thấy ràng buộc định dạng JSON (`items` và `id`) — output có thể làm hỏng cấu trúc bản dịch.");
+  }
+  return warnings;
+}
+
+function renderPromptWarnings(containerEl, warningMessages) {
+  if (!containerEl) return;
+  if (!warningMessages.length) {
+    containerEl.hidden = true;
+    containerEl.replaceChildren();
+    return;
+  }
+  const title = document.createElement("strong");
+  title.textContent = "⚠️ Cảnh báo kiểm tra System Prompt:";
+  const list = document.createElement("ul");
+  for (const msg of warningMessages) {
+    const li = document.createElement("li");
+    li.textContent = msg;
+    list.append(li);
+  }
+  containerEl.replaceChildren(title, list);
+  containerEl.hidden = false;
+}
+
+function getDraftSelectedStyle() {
+  if (!settingsModalDraft) return null;
+  return settingsModalDraft.styles.find((st) => st.id === settingsModalDraft.selectedStyleId)
+    || settingsModalDraft.styles[0]
+    || null;
+}
+
+function syncDraftDefaultStyleSelect() {
+  const select = $("setDefaultTranslationStyle");
+  if (!select || !settingsModalDraft) return;
+  const builtins = settingsModalDraft.styles.filter((st) => st.is_builtin);
+  const customs = settingsModalDraft.styles.filter((st) => !st.is_builtin);
+  const nodes = [new Option("Tự động theo nội dung sách", "auto")];
+  const addGroup = (label, items) => {
+    if (!items.length) return;
+    const group = document.createElement("optgroup");
+    group.label = label;
+    for (const st of items) {
+      group.append(new Option(st.name || "(Chưa đặt tên)", st.id));
+    }
+    nodes.push(group);
+  };
+  addGroup("Mặc định", builtins);
+  addGroup("Tùy chỉnh", customs);
+  select.replaceChildren(...nodes);
+  const valid = new Set(["auto", ...settingsModalDraft.styles.map((st) => st.id)]);
+  if (!valid.has(settingsModalDraft.defaultStyleId)) {
+    settingsModalDraft.defaultStyleId = "auto";
+  }
+  select.value = settingsModalDraft.defaultStyleId;
+}
+
+function renderDraftStylesList() {
+  const container = $("stylesList");
+  if (!container || !settingsModalDraft) return;
+  container.replaceChildren();
+  for (const st of settingsModalDraft.styles) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "style-list-item" + (st.id === settingsModalDraft.selectedStyleId ? " is-selected" : "");
+    btn.dataset.styleId = st.id;
+    btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", String(st.id === settingsModalDraft.selectedStyleId));
+
+    const head = document.createElement("div");
+    head.className = "style-list-item-head";
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "style-list-item-name";
+    nameSpan.textContent = st.name || "(Chưa đặt tên)";
+    const badge = document.createElement("span");
+    const isDefault = settingsModalDraft.defaultStyleId === st.id;
+    badge.className = "style-badge" + (isDefault ? " is-default" : st.is_builtin ? "" : " is-custom");
+    badge.textContent = isDefault ? "★ Mặc định" : st.is_builtin ? "Mẫu gốc" : "Tùy chỉnh";
+    head.append(nameSpan, badge);
+
+    const descSpan = document.createElement("span");
+    descSpan.className = "style-list-item-desc";
+    descSpan.textContent = st.description || st.style_prompt || "Chưa có mô tả";
+    btn.append(head, descSpan);
+
+    btn.addEventListener("click", () => {
+      settingsModalDraft.selectedStyleId = st.id;
+      renderDraftStylesList();
+      renderDraftStyleEditor();
+    });
+    container.append(btn);
+  }
+}
+
+function renderDraftStyleEditor() {
+  const st = getDraftSelectedStyle();
+  if (!st || !settingsModalDraft) return;
+  const isBuiltin = Boolean(st.is_builtin);
+  const isDefault = settingsModalDraft.defaultStyleId === st.id;
+  const badge = $("styleEditorBadge");
+  if (badge) {
+    badge.className = "style-badge" + (isBuiltin ? "" : " is-custom");
+    badge.textContent = isBuiltin ? "Mẫu mặc định (chỉ đọc)" : "Phong cách tùy chỉnh";
+  }
+  if ($("styleEditName")) $("styleEditName").value = st.name || "";
+  if ($("styleEditDesc")) $("styleEditDesc").value = st.description || "";
+  if ($("styleEditPrompt")) $("styleEditPrompt").value = st.style_prompt || "";
+  if ($("styleEditExamples")) $("styleEditExamples").value = st.examples || "";
+  for (const fieldId of ["styleEditName", "styleEditDesc", "styleEditPrompt", "styleEditExamples"]) {
+    if ($(fieldId)) $(fieldId).readOnly = isBuiltin;
+  }
+  if ($("deleteStyleBtn")) $("deleteStyleBtn").hidden = isBuiltin;
+  if ($("setAsDefaultStyleBtn")) {
+    $("setAsDefaultStyleBtn").disabled = isDefault;
+    $("setAsDefaultStyleBtn").textContent = isDefault ? "★ Đang là mặc định" : "Đặt làm mặc định";
+  }
+  if ($("compiledPromptDetails")?.open) {
+    refreshCompiledPromptPreview();
+  }
+}
+
+function createDraftCustomStyle(baseStyle = null) {
+  if (!settingsModalDraft) return;
+  const tempId = "custom-draft-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
+  const created = baseStyle
+    ? {
+        id: tempId,
+        client_new: true,
+        name: `${baseStyle.name} (Bản sao)`,
+        description: baseStyle.description || "",
+        style_prompt: baseStyle.style_prompt || "",
+        examples: baseStyle.examples || "",
+        is_builtin: false
+      }
+    : {
+        id: tempId,
+        client_new: true,
+        name: "Phong cách mới",
+        description: "",
+        style_prompt: "",
+        examples: "",
+        is_builtin: false
+      };
+  settingsModalDraft.styles.push(created);
+  settingsModalDraft.selectedStyleId = created.id;
+  syncDraftDefaultStyleSelect();
+  renderDraftStylesList();
+  renderDraftStyleEditor();
+  $("styleEditName")?.focus();
+  $("styleEditName")?.select();
+}
+
+function syncActiveStyleListRow() {
+  const st = getDraftSelectedStyle();
+  if (!st) return;
+  const item = $("stylesList")?.querySelector(`.style-list-item[data-style-id="${CSS.escape(st.id)}"]`);
+  if (!item) return;
+  const nameEl = item.querySelector(".style-list-item-name");
+  const descEl = item.querySelector(".style-list-item-desc");
+  if (nameEl) nameEl.textContent = st.name || "(Chưa đặt tên)";
+  if (descEl) descEl.textContent = st.description || st.style_prompt || "Chưa có mô tả";
+}
+
+function getEffectiveDraftSystemTemplate() {
+  if (!settingsModalDraft) return "";
+  const defaultTpl = (settingsData?.default_system_prompt_template || "").trim();
+  const current = (settingsModalDraft.systemPromptTemplate || "").trim();
+  return current === defaultTpl ? "" : settingsModalDraft.systemPromptTemplate;
+}
+
+function renderAdvancedSystemPromptTab() {
+  if (!settingsModalDraft) return;
+  const defaultTpl = settingsData?.default_system_prompt_template || "";
+  const effectiveCustom = getEffectiveDraftSystemTemplate();
+  const isCustom = Boolean((effectiveCustom || "").trim());
+  const textarea = $("setSystemPromptTemplate");
+  if (textarea) {
+    textarea.value = isCustom ? settingsModalDraft.systemPromptTemplate : defaultTpl;
+  }
+  const badge = $("systemPromptStateBadge");
+  if (badge) {
+    badge.className = "style-badge" + (isCustom ? " is-custom" : "");
+    badge.textContent = isCustom ? "Đã tùy chỉnh" : "Đang dùng mặc định";
+  }
+  const varsContainer = $("systemPromptVarList");
+  if (varsContainer) {
+    const vars = settingsData?.system_prompt_variables || [];
+    varsContainer.replaceChildren(...vars.map((item) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "prompt-var-chip";
+      btn.textContent = `{{${item.name}}}`;
+      btn.title = item.description || item.name;
+      btn.addEventListener("click", () => {
+        const area = $("setSystemPromptTemplate");
+        if (!area) return;
+        const token = `{{${item.name}}}`;
+        const start = area.selectionStart ?? area.value.length;
+        const end = area.selectionEnd ?? area.value.length;
+        area.value = area.value.slice(0, start) + token + area.value.slice(end);
+        area.focus();
+        area.setSelectionRange(start + token.length, start + token.length);
+        settingsModalDraft.systemPromptTemplate = area.value;
+        syncAdvancedWarningsAndBadge();
+      });
+      return btn;
+    }));
+  }
+  syncAdvancedWarningsAndBadge();
+}
+
+function syncAdvancedWarningsAndBadge() {
+  if (!settingsModalDraft) return;
+  const effectiveCustom = getEffectiveDraftSystemTemplate();
+  const isCustom = Boolean((effectiveCustom || "").trim());
+  const badge = $("systemPromptStateBadge");
+  if (badge) {
+    badge.className = "style-badge" + (isCustom ? " is-custom" : "");
+    badge.textContent = isCustom ? "Đã tùy chỉnh" : "Đang dùng mặc định";
+  }
+  const warnings = isCustom ? getSystemPromptWarnings(effectiveCustom) : [];
+  renderPromptWarnings($("systemPromptWarnings"), warnings);
+}
+
+async function refreshCompiledPromptPreview(target = "style") {
+  if (!settingsModalDraft) return;
+  const st = getDraftSelectedStyle() || FALLBACK_BUILTIN_STYLES[0];
+  const outEl = target === "advanced" ? $("advancedCompiledPromptOutput") : $("compiledPromptOutput");
+  const hashEl = target === "advanced" ? $("advancedCompiledPromptHash") : $("compiledPromptHash");
+  const warnEl = target === "advanced" ? null : $("compiledPromptWarnings");
+  if (outEl) {
+    outEl.hidden = false;
+    outEl.textContent = "Đang biên dịch prompt xem trước...";
+  }
+  try {
+    const res = await api("/api/settings/styles/preview-prompt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        style_id: st.client_new ? "natural" : st.id,
+        style_name: st.name || "Phong cách thử",
+        style_prompt: st.style_prompt || "",
+        examples: st.examples || "",
+        system_prompt_template: getEffectiveDraftSystemTemplate(),
+        target_lang: $("styleTestTargetLang")?.value || "vi",
+        sample_text: $("styleTestInput")?.value || ""
+      })
+    });
+    if (outEl) outEl.textContent = res.compiled_prompt || "";
+    if (hashEl) hashEl.textContent = res.prompt_hash ? `Hash: ${res.prompt_hash}` : "";
+    if (warnEl) renderPromptWarnings(warnEl, (res.warnings || []).map((w) => w.message));
+  } catch (err) {
+    if (outEl) outEl.textContent = `Không tạo được bản xem trước: ${err.message}`;
+  }
+}
+
+async function runSettingsStyleQuickTest() {
+  if (!settingsModalDraft) return;
+  const st = getDraftSelectedStyle() || FALLBACK_BUILTIN_STYLES[0];
+  const sampleText = ($("styleTestInput")?.value || "").trim();
+  const statusEl = $("styleTestStatus");
+  const resultEl = $("styleTestResult");
+  const runBtn = $("runStyleQuickTestBtn");
+  if (!sampleText) {
+    if (statusEl) {
+      statusEl.hidden = false;
+      statusEl.textContent = "Hãy nhập ít nhất 1 đoạn văn mẫu để thử dịch.";
+    }
+    $("styleTestInput")?.focus();
+    return;
+  }
+  const provider = $("setProvider")?.value || settingsData?.provider || "gemini_sub";
+  let model = null;
+  if (provider === "gemini_sub") model = $("setGeminiSubModel")?.value || null;
+  else if (provider === "chatgpt_sub") model = $("setChatgptSubModel")?.value ?? null;
+  else if (provider === "openai") model = $("setOpenaiTranslateModel")?.value?.trim() || null;
+  else if (provider === "gemini") model = $("setGeminiTranslateModel")?.value?.trim() || null;
+
+  if (runBtn) runBtn.disabled = true;
+  if (statusEl) {
+    statusEl.hidden = false;
+    statusEl.textContent = "Đang gọi AI thử dịch đoạn mẫu...";
+  }
+  if (resultEl) resultEl.hidden = true;
+  try {
+    const res = await api("/api/settings/styles/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sample_text: sampleText,
+        target_lang: $("styleTestTargetLang")?.value || "vi",
+        style_id: st.client_new ? "natural" : st.id,
+        style_name: st.name || "Phong cách thử",
+        style_prompt: st.style_prompt || "",
+        examples: st.examples || "",
+        system_prompt_template: getEffectiveDraftSystemTemplate(),
+        provider,
+        model
+      })
+    });
+    if (statusEl) statusEl.hidden = true;
+    if (resultEl) {
+      const head = document.createElement("div");
+      head.className = "style-test-result-head";
+      const badge = document.createElement("span");
+      badge.className = "style-badge " + (res.json_valid ? "is-default" : "");
+      badge.textContent = res.json_valid
+        ? "JSON hợp lệ ✓"
+        : `Thiếu ID: ${(res.missing_ids || []).join(", ")} ⚠`;
+      const meta = document.createElement("span");
+      meta.className = "muted-text";
+      meta.textContent = `${res.provider}/${res.model || "default"} · ${res.input_tokens || 0}→${res.output_tokens || 0} tokens`;
+      head.append(badge, meta);
+
+      const pairs = (res.items || []).map((item) => {
+        const pair = document.createElement("div");
+        pair.className = "style-test-pair";
+        const src = document.createElement("strong");
+        src.textContent = item.source;
+        const dst = document.createElement("p");
+        dst.textContent = item.translated || "(Trống)";
+        pair.append(src, dst);
+        return pair;
+      });
+      resultEl.replaceChildren(head, ...pairs);
+      resultEl.hidden = false;
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.hidden = false;
+      statusEl.textContent = `Lỗi thử dịch: ${err.message}`;
+    }
+  } finally {
+    if (runBtn) runBtn.disabled = false;
+  }
+}
+
 function closeSettingsModal() {
   const modal = $("settingsModal");
   if (modal.style.display === "none") return;
   modal.style.display = "none";
   modal.setAttribute("aria-hidden", "true");
+  settingsModalDraft = null;
   const opener = settingsModalOpener;
   settingsModalOpener = null;
   if (opener?.isConnected) opener.focus();
 }
 
-async function openSettingsModal(event) {
+async function openSettingsModal(event, initialTab = "general") {
   const modal = $("settingsModal");
+  if (!modal) return;
   settingsModalOpener = event?.currentTarget || document.activeElement;
-  await loadSettings();
-  await loadAmazonStatus();
-  $("setProvider").value = settingsData.provider || "gemini_sub";
-  $("setOcrWorkers").value = settingsData.ocr_workers || 6;
-  $("setGeminiSubStatus").textContent = settingsData.has_gemini_sub
-    ? "✅ Sẵn sàng"
-    : "❌ Chưa thấy agy CLI";
-  $("setChatgptSubStatus").textContent = settingsData.has_chatgpt_sub
-    ? "✅ Đã đăng nhập"
-    : "⚠️ Chưa đăng nhập";
-  $("setOpenaiKey").value = settingsData.openai_api_key || "";
-  $("setOpenaiOcrModel").value = settingsData.openai_ocr_model || "gpt-6-luna";
-  $("setOpenaiTranslateModel").value = settingsData.openai_translate_model || "gpt-6-luna";
-  $("setOpenaiBaseUrl").value = settingsData.openai_base_url || "";
-  $("setGeminiKey").value = settingsData.gemini_api_key || "";
-  $("setGeminiOcrModel").value = settingsData.gemini_ocr_model || "gemini-3-flash-preview";
-  $("setGeminiTranslateModel").value = settingsData.gemini_translate_model || "gemini-3-flash-preview";
-  modal.style.display = "flex";
-  modal.setAttribute("aria-hidden", "false");
-  $("setProvider").focus({ preventScroll: true });
-  await Promise.allSettled([
-    loadSubscriptionModelOptions(
-      "gemini_sub",
-      $("setGeminiSubModel"),
-      settingsData.gemini_sub_model || "gemini-4-hydrogen-low",
-      false,
-      $("setGeminiModelStatus")
-    ),
-    loadSubscriptionModelOptions(
-      "chatgpt_sub",
-      $("setChatgptSubModel"),
-      settingsData.chatgpt_sub_model || "",
-      false,
-      $("setChatgptModelStatus")
-    )
-  ]);
+  try {
+    await loadSettings();
+    await loadAmazonStatus().catch(() => {});
+    if ($("setProvider")) $("setProvider").value = settingsData.provider || "gemini_sub";
+    if ($("setOcrWorkers")) $("setOcrWorkers").value = settingsData.ocr_workers || 6;
+    if ($("setGeminiSubStatus")) {
+      $("setGeminiSubStatus").textContent = settingsData.has_gemini_sub
+        ? "✅ Sẵn sàng"
+        : "❌ Chưa thấy agy CLI";
+    }
+    if ($("setChatgptSubStatus")) {
+      $("setChatgptSubStatus").textContent = settingsData.has_chatgpt_sub
+        ? "✅ Đã đăng nhập"
+        : "⚠️ Chưa đăng nhập";
+    }
+    if ($("setOpenaiKey")) $("setOpenaiKey").value = settingsData.openai_api_key || "";
+    if ($("setOpenaiOcrModel")) $("setOpenaiOcrModel").value = settingsData.openai_ocr_model || "gpt-6-luna";
+    if ($("setOpenaiTranslateModel")) $("setOpenaiTranslateModel").value = settingsData.openai_translate_model || "gpt-6-luna";
+    if ($("setOpenaiBaseUrl")) $("setOpenaiBaseUrl").value = settingsData.openai_base_url || "";
+    if ($("setGeminiKey")) $("setGeminiKey").value = settingsData.gemini_api_key || "";
+    if ($("setGeminiOcrModel")) $("setGeminiOcrModel").value = settingsData.gemini_ocr_model || "gemini-3-flash-preview";
+    if ($("setGeminiTranslateModel")) $("setGeminiTranslateModel").value = settingsData.gemini_translate_model || "gemini-3-flash-preview";
+
+    const clonedStyles = getAllStyles().map((st) => ({ ...st }));
+    const defaultStyleId = getDefaultTranslationStyle();
+    settingsModalDraft = {
+      styles: clonedStyles,
+      defaultStyleId,
+      selectedStyleId:
+        defaultStyleId !== "auto" && clonedStyles.some((st) => st.id === defaultStyleId)
+          ? defaultStyleId
+          : (clonedStyles[0]?.id || "natural"),
+      systemPromptTemplate: settingsData.system_prompt_template || ""
+    };
+    syncDraftDefaultStyleSelect();
+    renderDraftStylesList();
+    renderDraftStyleEditor();
+    renderAdvancedSystemPromptTab();
+    if ($("advancedCompiledPromptOutput")) $("advancedCompiledPromptOutput").hidden = true;
+    if ($("styleTestResult")) $("styleTestResult").hidden = true;
+    if ($("styleTestStatus")) $("styleTestStatus").hidden = true;
+    selectSettingsTab(initialTab);
+
+    modal.style.display = "flex";
+    modal.setAttribute("aria-hidden", "false");
+    if (initialTab === "styles") {
+      $("setDefaultTranslationStyle")?.focus({ preventScroll: true });
+    } else if (initialTab === "advanced") {
+      $("setSystemPromptTemplate")?.focus({ preventScroll: true });
+    } else {
+      $("setProvider")?.focus({ preventScroll: true });
+    }
+    await Promise.allSettled([
+      loadSubscriptionModelOptions(
+        "gemini_sub",
+        $("setGeminiSubModel"),
+        settingsData.gemini_sub_model || "gemini-4-hydrogen-low",
+        false,
+        $("setGeminiModelStatus")
+      ),
+      loadSubscriptionModelOptions(
+        "chatgpt_sub",
+        $("setChatgptSubModel"),
+        settingsData.chatgpt_sub_model || "",
+        false,
+        $("setChatgptModelStatus")
+      )
+    ]);
+  } catch (err) {
+    console.error("Failed to open settings modal:", err);
+    alert("Không mở được Cài đặt: " + (err?.message || String(err)));
+  }
 }
+
+$("settingsTabGeneralBtn")?.addEventListener("click", () => selectSettingsTab("general"));
+$("settingsTabStylesBtn")?.addEventListener("click", () => selectSettingsTab("styles"));
+$("settingsTabAdvancedBtn")?.addEventListener("click", () => selectSettingsTab("advanced"));
+$("autoTranslationStyle")?.addEventListener("change", (event) => {
+  event.currentTarget.dataset.userSelected = event.currentTarget.value;
+});
+$("setDefaultTranslationStyle")?.addEventListener("change", (event) => {
+  if (!settingsModalDraft) return;
+  settingsModalDraft.defaultStyleId = event.currentTarget.value;
+  renderDraftStylesList();
+  renderDraftStyleEditor();
+});
+$("addCustomStyleBtn")?.addEventListener("click", () => createDraftCustomStyle(null));
+$("duplicateStyleBtn")?.addEventListener("click", () => createDraftCustomStyle(getDraftSelectedStyle()));
+$("setAsDefaultStyleBtn")?.addEventListener("click", () => {
+  const st = getDraftSelectedStyle();
+  if (!st || !settingsModalDraft) return;
+  settingsModalDraft.defaultStyleId = st.id;
+  syncDraftDefaultStyleSelect();
+  renderDraftStylesList();
+  renderDraftStyleEditor();
+});
+$("deleteStyleBtn")?.addEventListener("click", () => {
+  const st = getDraftSelectedStyle();
+  if (!st || st.is_builtin || !settingsModalDraft) return;
+  if (!confirm(`Xóa phong cách "${st.name || "này"}"?`)) return;
+  settingsModalDraft.styles = settingsModalDraft.styles.filter((item) => item.id !== st.id);
+  if (settingsModalDraft.defaultStyleId === st.id) {
+    settingsModalDraft.defaultStyleId = "auto";
+  }
+  settingsModalDraft.selectedStyleId = settingsModalDraft.styles[0]?.id || "natural";
+  syncDraftDefaultStyleSelect();
+  renderDraftStylesList();
+  renderDraftStyleEditor();
+});
+for (const [elId, prop] of [
+  ["styleEditName", "name"],
+  ["styleEditDesc", "description"],
+  ["styleEditPrompt", "style_prompt"],
+  ["styleEditExamples", "examples"]
+]) {
+  $(elId)?.addEventListener("input", (event) => {
+    const st = getDraftSelectedStyle();
+    if (!st || st.is_builtin) return;
+    st[prop] = event.currentTarget.value;
+    syncActiveStyleListRow();
+    if (prop === "name") syncDraftDefaultStyleSelect();
+  });
+}
+$("compiledPromptDetails")?.addEventListener("toggle", (event) => {
+  if (event.currentTarget.open) refreshCompiledPromptPreview("style");
+});
+$("refreshCompiledPromptBtn")?.addEventListener("click", () => refreshCompiledPromptPreview("style"));
+$("runStyleQuickTestBtn")?.addEventListener("click", runSettingsStyleQuickTest);
+$("setSystemPromptTemplate")?.addEventListener("input", (event) => {
+  if (!settingsModalDraft) return;
+  settingsModalDraft.systemPromptTemplate = event.currentTarget.value;
+  syncAdvancedWarningsAndBadge();
+});
+$("resetSystemPromptBtn")?.addEventListener("click", () => {
+  if (!settingsModalDraft) return;
+  settingsModalDraft.systemPromptTemplate = "";
+  renderAdvancedSystemPromptTab();
+  if ($("advancedCompiledPromptOutput") && !$("advancedCompiledPromptOutput").hidden) {
+    refreshCompiledPromptPreview("advanced");
+  }
+});
+$("previewAdvancedPromptBtn")?.addEventListener("click", () => refreshCompiledPromptPreview("advanced"));
 
 $("openSettingsBtn").addEventListener("click", openSettingsModal);
 $("quickAiBtn").addEventListener("click", openSettingsModal);
@@ -2886,6 +3644,68 @@ $("bannerLoginChatgptBtn").addEventListener("click", () => triggerSubLogin("chat
 
 $("saveSettingsBtn").addEventListener("click", async () => {
   try {
+    let payloadStyles = [];
+    let defaultStyleToSave = getDefaultTranslationStyle();
+    let systemPromptToSave = settingsData?.system_prompt_template || "";
+    if (settingsModalDraft) {
+      const invalidStyle = settingsModalDraft.styles.find(
+        (st) => !st.is_builtin && !(st.name || "").trim()
+      );
+      if (invalidStyle) {
+        settingsModalDraft.selectedStyleId = invalidStyle.id;
+        selectSettingsTab("styles");
+        renderDraftStylesList();
+        renderDraftStyleEditor();
+        $("styleEditName")?.focus();
+        alert("Tên phong cách dịch không được để trống.");
+        return;
+      }
+      systemPromptToSave = getEffectiveDraftSystemTemplate();
+      const warnings = getSystemPromptWarnings(systemPromptToSave);
+      if (warnings.length) {
+        const confirmed = confirm(
+          "System Prompt nâng cao đang có cảnh báo:\n- " +
+            warnings.join("\n- ") +
+            "\n\nBạn vẫn muốn lưu chứ?"
+        );
+        if (!confirmed) {
+          selectSettingsTab("advanced");
+          return;
+        }
+      }
+      const chosenDefault = settingsModalDraft.styles.find(
+        (st) => st.id === settingsModalDraft.defaultStyleId
+      );
+      defaultStyleToSave = settingsModalDraft.defaultStyleId;
+      // If a brand-new custom style was set as default, generate stable slug ID on server?
+      // Assign stable client ID now so default_translation_style matches it cleanly on first save!
+      payloadStyles = settingsModalDraft.styles
+        .filter((st) => !st.is_builtin)
+        .map((st) => {
+          let finalId = st.id;
+          if (st.client_new) {
+            const slug = (st.name || "style")
+              .normalize("NFKD")
+              .replace(/[\u0300-\u036f]/g, "")
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, "-")
+              .replace(/^-+|-+$/g, "")
+              .slice(0, 28) || "style";
+            finalId = `custom-${slug}-${Math.random().toString(36).slice(2, 6)}`;
+            if (chosenDefault && chosenDefault.id === st.id) {
+              defaultStyleToSave = finalId;
+            }
+          }
+          return {
+            id: finalId,
+            name: (st.name || "").trim(),
+            description: (st.description || "").trim(),
+            style_prompt: (st.style_prompt || "").trim(),
+            examples: (st.examples || "").trim()
+          };
+        });
+    }
+
     await api("/api/settings", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -2900,11 +3720,17 @@ $("saveSettingsBtn").addEventListener("click", async () => {
         openai_base_url: $("setOpenaiBaseUrl").value.trim(),
         gemini_api_key: $("setGeminiKey").value.trim(),
         gemini_ocr_model: $("setGeminiOcrModel").value.trim() || "gemini-3-flash-preview",
-        gemini_translate_model: $("setGeminiTranslateModel").value.trim() || "gemini-3-flash-preview"
+        gemini_translate_model: $("setGeminiTranslateModel").value.trim() || "gemini-3-flash-preview",
+        default_translation_style: defaultStyleToSave,
+        custom_translation_styles: payloadStyles,
+        system_prompt_template: systemPromptToSave
       })
     });
     closeSettingsModal();
     await loadSettings();
+    if (currentView === "detail" && currentBookDetail) {
+      renderCurrentEditionsMatrix();
+    }
   } catch (err) {
     alert(err.message);
   }

@@ -14,7 +14,6 @@ DEFAULT_INTRO_TITLES = {
     "vi": "Mở đầu",
     "en": "Introduction",
     "ja": "はじめに",
-    "zh": "前言",
 }
 
 _PURE_NUMBER_OR_SYMBOL_RE = re.compile(

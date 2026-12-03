@@ -28,10 +28,6 @@ _LANG_NAME_TO_CODE = {
     "japanese": "ja",
     "vietnamese": "vi",
     "english": "en",
-    "chinese": "zh",
-    "korean": "ko",
-    "french": "fr",
-    "german": "de",
 }
 
 
@@ -980,6 +976,8 @@ class BookWorkspace:
                             "source_version_label": version.get("source_version_label", ""),
                             "style": version.get("resolved_translation_style")
                             or version.get("translation_style", ""),
+                            "style_name": version.get("translation_style_name", ""),
+                            "prompt_hash": version.get("prompt_hash", ""),
                         }
                         editions.setdefault(
                             lang_k,

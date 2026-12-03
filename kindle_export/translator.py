@@ -15,30 +15,24 @@ from .ai_providers import AIError, build_ai_adapter
 from .config import AppSettings
 from .models import DocumentBlock, MergedDocument, TranslatedDocument
 from .storage import BookWorkspace, atomic_write_json, document_fingerprint
+from .translation_styles import (
+    BUILTIN_TRANSLATION_STYLES,
+    TranslationStyleDefinition,
+    compile_translation_prompt,
+    compute_prompt_config_hash,
+    get_style_by_id,
+    resolve_effective_style,
+    validate_system_prompt_template,
+)
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
 TRANSLATION_STYLES = {
-    "natural": "Tự nhiên",
-    "novel": "Tiểu thuyết",
-    "technical": "Khoa học / kỹ thuật",
-    "guide": "Giáo trình / hướng dẫn",
+    style.id: style.name for style in BUILTIN_TRANSLATION_STYLES
 }
 
 TRANSLATION_STYLE_INSTRUCTIONS = {
-    "natural": "Dùng câu văn tự nhiên, rõ nghĩa và trung thành với sắc thái của nguyên tác.",
-    "novel": (
-        "Giữ giọng kể, nhịp văn, hội thoại và cá tính nhân vật. "
-        "Chọn cách xưng hô theo quan hệ nhân vật và giữ nhất quán xuyên suốt."
-    ),
-    "technical": (
-        "Ưu tiên độ chính xác. Giữ nguyên ý nghĩa thuật ngữ, số liệu, đơn vị, "
-        "công thức, chú thích và cấu trúc bảng."
-    ),
-    "guide": (
-        "Ưu tiên câu rõ, dễ làm theo. Giữ nguyên thứ tự thao tác, ví dụ, "
-        "cảnh báo và quan hệ giữa các bước."
-    ),
+    style.id: style.style_prompt for style in BUILTIN_TRANSLATION_STYLES
 }
 
 
@@ -48,9 +42,13 @@ def resolve_translation_style(
     book_title: str,
     model: str,
     requested_style: str,
+    settings: Any = None,
 ) -> str:
-    if requested_style in TRANSLATION_STYLES:
-        return requested_style
+    req = (requested_style or "").strip()
+    if req and req != "auto":
+        if get_style_by_id(req, settings) is not None:
+            return req
+        return "natural"
 
     sample_lines = [
         block.text.strip()
@@ -89,10 +87,6 @@ LANGUAGE_NAMES = {
     "vi": "Vietnamese (Tiếng Việt)",
     "en": "English",
     "ja": "Japanese (日本語)",
-    "zh": "Chinese (中文)",
-    "ko": "Korean (한국어)",
-    "fr": "French (Français)",
-    "de": "German (Deutsch)",
 }
 
 
@@ -233,25 +227,12 @@ def _build_translation_prompt(
     glossary: list[dict[str, str]] | None = None,
     translation_style: str = "natural",
     preserve_markdown: bool = False,
+    source_lang_label: str = "",
+    settings: Any = None,
+    style_def: TranslationStyleDefinition | None = None,
+    book_notes: str = "",
+    system_prompt_template: str | None = None,
 ) -> str:
-    context_section = ""
-    if glossary:
-        gl = "\n".join(f"- {g['source']} => {g['target']}" for g in glossary)
-        context_section += (
-            "\nMANDATORY GLOSSARY (always use EXACTLY these renderings for names/terms, never vary spelling):\n"
-            + gl
-            + "\n"
-        )
-    if rolling_context:
-        ctx_lines = [
-            f"- Source: {src}\n  Translated: {dst}" for src, dst in rolling_context[-3:]
-        ]
-        context_section += (
-            "\nPREVIOUS SENTENCES FOR PRONOUN / TERMINOLOGY CONSISTENCY (DO NOT INCLUDE IN OUTPUT):\n"
-            + "\n".join(ctx_lines)
-            + "\n"
-        )
-
     payload_items = [
         {
             "id": b.id,
@@ -261,25 +242,25 @@ def _build_translation_prompt(
         }
         for b in batch
     ]
-
-    style_instructions = TRANSLATION_STYLE_INSTRUCTIONS.get(
-        translation_style, TRANSLATION_STYLE_INSTRUCTIONS["natural"]
+    resolved_def = style_def or resolve_effective_style(translation_style, settings)
+    template = (
+        system_prompt_template
+        if system_prompt_template is not None
+        else getattr(settings, "system_prompt_template", "")
     )
-    return f"""You are an expert book translator.
-Translate the following structured book blocks from "{book_title}" into natural, fluent, publication-grade {target_lang_label}.
-TRANSLATION STYLE: {TRANSLATION_STYLES.get(translation_style, TRANSLATION_STYLES["natural"])}
-{style_instructions}
-
-STRICT RULES:
-1. Return EVERY item in `items` with the EXACT SAME `id` and in the EXACT SAME order ({len(batch)} items total). Never drop, merge, or summarize items.
-2. Keep character pronouns, tone, register, and proper-noun transcriptions strictly consistent with the previous context.
-3. For `table` blocks: translate every cell in `table_rows` preserving exact row/column counts, and translate `text` if non-empty. For non-table blocks, keep `table_rows` as `[]`.
-4. Output ONLY the target language ({target_lang_label}) in `text` and `table_rows` (this is a single-language translated edition, NOT bilingual).
-{"5. Preserve Markdown emphasis, inline code, links, and link destinations from the source." if preserve_markdown else ""}
-{context_section}
-INPUT BLOCKS JSON:
-{json.dumps(payload_items, ensure_ascii=False)}
-"""
+    compiled, _ = compile_translation_prompt(
+        payload_items=payload_items,
+        target_lang_label=target_lang_label,
+        book_title=book_title,
+        style=resolved_def,
+        source_lang_label=source_lang_label,
+        rolling_context=rolling_context,
+        glossary=glossary,
+        book_notes=book_notes,
+        preserve_markdown=preserve_markdown,
+        system_prompt_template=template,
+    )
+    return compiled
 
 
 def translate_book_title(
@@ -289,6 +270,8 @@ def translate_book_title(
     model: str,
     translation_style: str = "natural",
     glossary: list[dict[str, str]] | None = None,
+    settings: Any = None,
+    book_notes: str = "",
 ) -> str:
     """Translate only a book's title using the same structured provider contract."""
     source_title = (book_title or "").strip()
@@ -307,6 +290,8 @@ def translate_book_title(
             rolling_context=[],
             glossary=glossary,
             translation_style=translation_style,
+            settings=settings,
+            book_notes=book_notes,
         )
     )
     translated_items, _, _ = adapter.translate_batch(prompt, model=model)
@@ -360,6 +345,8 @@ def audit_and_repair_japanese_residuals(
     translation_style: str = "natural",
     glossary: list[dict[str, str]] | None = None,
     preserve_markdown: bool = False,
+    settings: Any = None,
+    book_notes: str = "",
     stop_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
 ) -> tuple[list[DocumentBlock], dict[str, Any]]:
@@ -427,10 +414,16 @@ Return every candidate id exactly once. In each output item's `text`, return onl
 
 CANDIDATES:
 """
+    style_def = resolve_effective_style(translation_style, settings)
+    notes_line = (
+        f"\nBOOK-SPECIFIC TRANSLATION NOTES: {book_notes.strip()}"
+        if (book_notes or "").strip()
+        else ""
+    )
     repair_prompt_prefix = f"""You are repairing confirmed omissions in the {target_lang_label} translation of the Japanese book {book_title!r}.
 Only these blocks were classified as having accidental Japanese left untranslated. Translate from the original source and use the existing translation and nearby context to preserve the already-correct wording. Make the smallest necessary changes; do not rewrite unrelated sentences.
-Keep personal/place names, approved glossary forms, deliberate Japanese quotations/examples, and meaningful sound effects as they are. Preserve paragraph meaning and table row/column counts. Follow this style: {TRANSLATION_STYLES.get(translation_style, TRANSLATION_STYLES['natural'])}.
-{TRANSLATION_STYLE_INSTRUCTIONS.get(translation_style, TRANSLATION_STYLE_INSTRUCTIONS['natural'])}
+Keep personal/place names, approved glossary forms, deliberate Japanese quotations/examples, and meaningful sound effects as they are. Preserve paragraph meaning and table row/column counts. Follow this style: {style_def.name}.
+{style_def.style_prompt}{notes_line}
 {"Preserve Markdown emphasis, inline code, links, and link destinations from the existing translation." if preserve_markdown else ""}
 """
     glossary_entries = glossary or []
@@ -600,6 +593,7 @@ def _batch_cache_key(
     glossary_sig: str = "",
     provider: str = "",
     translation_style: str = "natural",
+    prompt_hash: str = "",
 ) -> str:
     raw = json.dumps(
         {
@@ -607,12 +601,27 @@ def _batch_cache_key(
             "model": model,
             "provider": provider,
             "style": translation_style,
+            "prompt_hash": prompt_hash,
             "glossary": glossary_sig,
             "items": [(b.id, b.text, b.table_rows) for b in batch],
         },
         ensure_ascii=False,
     )
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _resolve_translation_model(
+    settings: AppSettings, provider_name: str, model_override: str | None = None
+) -> str:
+    if model_override is not None:
+        return model_override
+    if provider_name == "gemini_sub":
+        return settings.gemini_sub_model
+    if provider_name == "chatgpt_sub":
+        return settings.chatgpt_sub_model
+    if provider_name == "gemini":
+        return settings.gemini_translate_model
+    return settings.openai_translate_model
 
 
 def _latest_original_epub_source(workspace: BookWorkspace) -> MergedDocument | None:
@@ -638,6 +647,7 @@ def run_translation_preview(
     model_override: str | None = None,
     translation_style: str = "natural",
     source_document: MergedDocument | None = None,
+    book_notes: str = "",
 ) -> dict[str, Any]:
     source_document = source_document or _latest_original_epub_source(workspace)
     if source_document is None and not workspace.merged_path.exists():
@@ -648,16 +658,7 @@ def run_translation_preview(
     )
     meta = workspace.load_metadata()
     adapter, provider_name = build_ai_adapter(settings, provider_override)
-    if model_override is not None:
-        model_name = model_override
-    elif provider_name == "gemini_sub":
-        model_name = settings.gemini_sub_model
-    elif provider_name == "chatgpt_sub":
-        model_name = settings.chatgpt_sub_model
-    elif provider_name == "gemini":
-        model_name = settings.gemini_translate_model
-    else:
-        model_name = settings.openai_translate_model
+    model_name = _resolve_translation_model(settings, provider_name, model_override)
 
     sample_blocks: list[DocumentBlock] = []
     sample_chars = 0
@@ -679,17 +680,31 @@ def run_translation_preview(
         raise RuntimeError("Không tìm thấy đoạn văn bản để tạo bản dịch thử.")
 
     resolved_style = resolve_translation_style(
-        adapter, merged.blocks, meta.title, model_name, translation_style
+        adapter, merged.blocks, meta.title, model_name, translation_style, settings=settings
     )
+    style_def = resolve_effective_style(resolved_style, settings)
+    source_code = (merged.detected_language or "").lower().strip()
+    source_label = LANGUAGE_NAMES.get(source_code, merged.detected_language or "")
     target_code = target_lang.lower().strip()
     target_label = LANGUAGE_NAMES.get(target_code, target_lang)
+    preserve_md = merged.source_format == "markdown"
+    prompt_hash = compute_prompt_config_hash(
+        getattr(settings, "system_prompt_template", ""),
+        style_def,
+        book_notes=book_notes,
+        preserve_markdown=preserve_md,
+    )
     prompt = _build_translation_prompt(
         batch=sample_blocks,
         target_lang_label=target_label,
         book_title=meta.title,
         rolling_context=[],
         translation_style=resolved_style,
-        preserve_markdown=merged.source_format == "markdown",
+        preserve_markdown=preserve_md,
+        source_lang_label=source_label,
+        settings=settings,
+        style_def=style_def,
+        book_notes=book_notes,
     )
     translated_items, _, _ = adapter.translate_batch(prompt, model=model_name)
     by_id = {str(item.get("id", "")): item for item in translated_items}
@@ -702,6 +717,9 @@ def run_translation_preview(
         "model": model_name,
         "translation_style": translation_style,
         "resolved_translation_style": resolved_style,
+        "resolved_translation_style_name": style_def.name,
+        "translation_notes": book_notes,
+        "prompt_hash": prompt_hash,
         "source_blocks": [
             {
                 "id": block.id,
@@ -723,6 +741,80 @@ def run_translation_preview(
     }
 
 
+def run_style_quick_test(
+    settings: AppSettings,
+    sample_text: str,
+    target_lang: str = "vi",
+    source_lang: str = "ja",
+    style_def: TranslationStyleDefinition | None = None,
+    system_prompt_template: str = "",
+    book_notes: str = "",
+    provider_override: str | None = None,
+    model_override: str | None = None,
+) -> dict[str, Any]:
+    """Run a quick sample translation in Settings to verify style tone and JSON contract."""
+    paragraphs = [line.strip() for line in re.split(r"\n\s*\n|\n", sample_text or "") if line.strip()][:8]
+    if not paragraphs:
+        raise ValueError("Hãy nhập ít nhất 1 đoạn văn mẫu để thử dịch.")
+
+    active_style = style_def or resolve_effective_style("natural", settings)
+    source_code = (source_lang or "ja").lower().strip()
+    source_label = LANGUAGE_NAMES.get(source_code, source_lang)
+    target_code = (target_lang or "vi").lower().strip()
+    target_label = LANGUAGE_NAMES.get(target_code, target_lang)
+
+    blocks = [
+        DocumentBlock(id=f"test_{idx}", type="paragraph", text=paragraph)
+        for idx, paragraph in enumerate(paragraphs, start=1)
+    ]
+    payload_items = [
+        {"id": b.id, "type": b.type, "text": b.text, "table_rows": []}
+        for b in blocks
+    ]
+    compiled_prompt, prompt_hash = compile_translation_prompt(
+        payload_items=payload_items,
+        target_lang_label=target_label,
+        book_title="Đoạn mẫu thử nghiệm",
+        style=active_style,
+        source_lang_label=source_label,
+        book_notes=book_notes,
+        system_prompt_template=system_prompt_template,
+    )
+
+    adapter, provider_name = build_ai_adapter(settings, provider_override)
+    model_name = _resolve_translation_model(settings, provider_name, model_override)
+    translated_items, in_tok, out_tok = adapter.translate_batch(compiled_prompt, model=model_name)
+
+    by_id = {str(item.get("id", "")): item for item in translated_items}
+    missing_ids = [
+        b.id
+        for b in blocks
+        if b.id not in by_id or not str(by_id[b.id].get("text", "") or "").strip()
+    ]
+    result_items = [
+        {
+            "id": b.id,
+            "source": b.text,
+            "translated": str(by_id.get(b.id, {}).get("text", "") or "").strip(),
+        }
+        for b in blocks
+    ]
+    return {
+        "provider": provider_name,
+        "model": model_name,
+        "style_id": active_style.id,
+        "style_name": active_style.name,
+        "prompt_hash": prompt_hash,
+        "compiled_prompt": compiled_prompt,
+        "warnings": validate_system_prompt_template(system_prompt_template),
+        "json_valid": len(missing_ids) == 0,
+        "missing_ids": missing_ids,
+        "items": result_items,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+    }
+
+
 def run_translation_pipeline(
     workspace: BookWorkspace,
     settings: AppSettings,
@@ -737,6 +829,7 @@ def run_translation_pipeline(
     stop_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
     source_document: MergedDocument | None = None,
+    book_notes: str = "",
 ) -> TranslatedDocument:
     source_document = source_document or _latest_original_epub_source(workspace)
     if source_document is None and not workspace.merged_path.exists():
@@ -748,24 +841,25 @@ def run_translation_pipeline(
     meta = workspace.load_metadata()
 
     adapter, provider_name = build_ai_adapter(settings, provider_override)
-    if model_override is not None:
-        model_name = model_override
-    elif provider_name == "gemini_sub":
-        model_name = settings.gemini_sub_model
-    elif provider_name == "chatgpt_sub":
-        model_name = settings.chatgpt_sub_model
-    elif provider_name == "gemini":
-        model_name = settings.gemini_translate_model
-    else:
-        model_name = settings.openai_translate_model
+    model_name = _resolve_translation_model(settings, provider_name, model_override)
 
     max_workers = max(1, workers or settings.translate_workers)
     if provider_name in ("gemini_sub", "chatgpt_sub"):
         max_workers = min(max_workers, 2)
+    source_code = (merged.detected_language or "").lower().strip()
+    source_label = LANGUAGE_NAMES.get(source_code, merged.detected_language or "")
     target_code = target_lang.lower().strip()
     target_label = LANGUAGE_NAMES.get(target_code, target_lang)
     resolved_style = resolved_translation_style or resolve_translation_style(
-        adapter, merged.blocks, meta.title, model_name, translation_style
+        adapter, merged.blocks, meta.title, model_name, translation_style, settings=settings
+    )
+    style_def = resolve_effective_style(resolved_style, settings)
+    preserve_md = merged.source_format == "markdown"
+    prompt_hash = compute_prompt_config_hash(
+        getattr(settings, "system_prompt_template", ""),
+        style_def,
+        book_notes=book_notes,
+        preserve_markdown=preserve_md,
     )
 
     cache_dir = workspace.translation_cache_dir(target_code)
@@ -813,6 +907,14 @@ def run_translation_pipeline(
                 existing_translation.target_language.lower() == target_code
                 and existing_translation.source_fingerprint == source_fingerprint
                 and existing_translation.source_book_title.strip() == meta.title.strip()
+                and (
+                    existing_translation.prompt_hash == prompt_hash
+                    if existing_translation.prompt_hash
+                    else (
+                        (existing_translation.resolved_translation_style or existing_translation.translation_style)
+                        == resolved_style
+                    )
+                )
             ):
                 translated_title = existing_translation.translated_title.strip()
         except Exception:
@@ -833,6 +935,8 @@ def run_translation_pipeline(
                 model=model_name,
                 translation_style=resolved_style,
                 glossary=glossary,
+                settings=settings,
+                book_notes=book_notes,
             )
         except Exception as exc:
             if progress_cb:
@@ -859,6 +963,9 @@ def run_translation_pipeline(
             translation_id=translation_id or uuid.uuid4().hex[:12],
             translation_style=translation_style,
             resolved_translation_style=resolved_style,
+            translation_style_name=style_def.name,
+            translation_notes=book_notes,
+            prompt_hash=prompt_hash,
             source_fingerprint=source_fingerprint,
             source_version_id=merged.source_version_id,
             source_format=merged.source_format,
@@ -906,6 +1013,7 @@ def run_translation_pipeline(
                 glossary_sig,
                 provider=provider_name,
                 translation_style=resolved_style,
+                prompt_hash=prompt_hash,
             )
             cfile: Path = cache_dir / f"batch_{ckey}.json"
             cached_items: list[dict[str, Any]] | None = None
@@ -928,7 +1036,11 @@ def run_translation_pipeline(
                     rolling_context=rolling_ctx,
                     glossary=_glossary_for_batch(glossary, batch),
                     translation_style=resolved_style,
-                    preserve_markdown=merged.source_format == "markdown",
+                    preserve_markdown=preserve_md,
+                    source_lang_label=source_label,
+                    settings=settings,
+                    style_def=style_def,
+                    book_notes=book_notes,
                 )
                 items, in_tok, out_tok = adapter.translate_batch(prompt, model=model_name)
                 by_id = {str(it.get("id", "")): it for it in items}
@@ -1014,7 +1126,9 @@ def run_translation_pipeline(
                 book_title=meta.title,
                 translation_style=resolved_style,
                 glossary=glossary,
-                preserve_markdown=merged.source_format == "markdown",
+                preserve_markdown=preserve_md,
+                settings=settings,
+                book_notes=book_notes,
                 stop_event=stop_event,
                 progress_cb=_quality_progress if progress_cb else None,
             )
@@ -1041,6 +1155,9 @@ def run_translation_pipeline(
         translation_id=translation_id or uuid.uuid4().hex[:12],
         translation_style=translation_style,
         resolved_translation_style=resolved_style,
+        translation_style_name=style_def.name,
+        translation_notes=book_notes,
+        prompt_hash=prompt_hash,
         cover_rel_path=merged.cover_rel_path,
         source_fingerprint=source_fingerprint,
         source_version_id=merged.source_version_id,

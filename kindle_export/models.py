@@ -82,6 +82,9 @@ class TranslatedDocument(BaseModel):
     translation_id: str = ""
     translation_style: str = "natural"
     resolved_translation_style: str = "natural"
+    translation_style_name: str = ""
+    translation_notes: str = ""
+    prompt_hash: str = ""
     created_at: str = Field(default_factory=utc_now_iso)
     cover_rel_path: str = ""
     source_fingerprint: str = ""
@@ -103,6 +106,8 @@ class BookMetadata(BaseModel):
     capture_complete: bool = False
     started_from_beginning: bool = False
     capture_start_verified: bool = False
+    translation_style: str = ""
+    translation_notes: str = ""
     last_autopilot_request: dict[str, Any] = Field(default_factory=dict)
     created_at: str = Field(default_factory=utc_now_iso)
     updated_at: str = Field(default_factory=utc_now_iso)

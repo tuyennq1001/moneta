@@ -10,6 +10,16 @@ from typing import Any, Literal
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
+from .translation_styles import (
+    DEFAULT_SYSTEM_PROMPT_TEMPLATE,
+    SYSTEM_PROMPT_VARIABLES,
+    TranslationStyleDefinition,
+    list_all_styles,
+    normalize_default_style_id,
+    sanitize_custom_styles,
+    validate_system_prompt_template,
+)
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -58,6 +68,9 @@ class AppSettings(BaseModel):
     gemini_translate_model: str = "gemini-3-flash-preview"
     ocr_workers: int = Field(default=6, ge=1, le=20)
     translate_workers: int = Field(default=4, ge=1, le=16)
+    default_translation_style: str = "auto"
+    custom_translation_styles: list[TranslationStyleDefinition] = Field(default_factory=list)
+    system_prompt_template: str = ""
 
     def effective_openai_key(self) -> str:
         return (self.openai_api_key or os.getenv("OPENAI_API_KEY", "")).strip()
@@ -118,8 +131,22 @@ def save_settings(updates: dict[str, Any]) -> AppSettings:
             if k in ("openai_api_key", "gemini_api_key") and isinstance(v, str):
                 if is_masked_secret(v):
                     continue
+            if k == "custom_translation_styles":
+                merged[k] = [style.model_dump() for style in sanitize_custom_styles(v)]
+                continue
+            if k == "system_prompt_template" and isinstance(v, str):
+                cleaned = v.strip()
+                merged[k] = "" if cleaned == DEFAULT_SYSTEM_PROMPT_TEMPLATE.strip() else v
+                continue
             merged[k] = v
         validated = AppSettings.model_validate(merged)
+        normalized_default = normalize_default_style_id(
+            validated.default_translation_style, validated
+        )
+        if normalized_default != validated.default_translation_style:
+            validated = validated.model_copy(
+                update={"default_translation_style": normalized_default}
+            )
         tmp_path = SETTINGS_PATH.with_suffix(".json.tmp")
         tmp_path.write_text(
             json.dumps(validated.model_dump(), ensure_ascii=False, indent=2),
@@ -140,5 +167,11 @@ def public_settings_dict(settings: AppSettings | None = None) -> dict[str, Any]:
     d["gemini_api_key"] = mask_secret(eff_gem)
     d["has_openai_key"] = bool(eff_oai)
     d["has_gemini_key"] = bool(eff_gem)
+    d["default_translation_style"] = normalize_default_style_id(s.default_translation_style, s)
+    d["translation_styles"] = [style.model_dump() for style in list_all_styles(s)]
+    d["system_prompt_template"] = s.system_prompt_template
+    d["default_system_prompt_template"] = DEFAULT_SYSTEM_PROMPT_TEMPLATE
+    d["system_prompt_variables"] = SYSTEM_PROMPT_VARIABLES
+    d["system_prompt_warnings"] = validate_system_prompt_template(s.system_prompt_template)
     d.update(check_subscription_status())
     return d
