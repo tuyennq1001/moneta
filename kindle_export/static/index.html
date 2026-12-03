@@ -561,9 +561,9 @@
   </div>
 
   <!-- Create Manual Book Modal -->
-  <div id="newBookModal" class="modal-backdrop" style="display:none;">
-    <div class="modal">
-      <h3>Tạo dự án sách thủ công</h3>
+  <div id="newBookModal" class="modal-backdrop" aria-hidden="true" style="display:none;">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="newBookModalTitle">
+      <h3 id="newBookModalTitle">Tạo dự án sách thủ công</h3>
       <label for="newBookTitle">Tên sách</label>
       <input id="newBookTitle" type="text" placeholder="Ví dụ: カエルの楽園" />
       <label for="newBookAuthor">Tác giả</label>
@@ -584,9 +584,12 @@
   <div id="settingsModal" class="modal-backdrop settings-backdrop" aria-hidden="true" style="display:none;">
     <section class="modal modal-wide settings-modal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle" aria-describedby="settingsModalDescription" tabindex="-1">
       <header class="settings-modal-header">
-        <div>
-          <h3 id="settingsModalTitle">Cài đặt Moneta</h3>
-          <p id="settingsModalDescription">Quản lý công cụ AI, thư viện phong cách dịch và khung System Prompt nâng cao.</p>
+        <div class="settings-modal-titlebar">
+          <div>
+            <h3 id="settingsModalTitle">Cài đặt Moneta</h3>
+            <p id="settingsModalDescription">Quản lý công cụ AI, thư viện phong cách dịch và khung System Prompt nâng cao.</p>
+          </div>
+          <button id="closeSettingsHeaderBtn" type="button" class="btn btn-secondary btn-sm modal-close-btn" data-icon="close" data-tooltip="Đóng" aria-label="Đóng"></button>
         </div>
         <div id="settingsTabs" class="settings-tabs" role="tablist" aria-label="Nhóm cài đặt">
           <button id="settingsTabGeneralBtn" class="settings-tab-btn" type="button" role="tab" aria-selected="true" aria-controls="settingsTabGeneral">AI &amp; Tài khoản</button>
@@ -830,12 +833,8 @@
         </div>
       </div>
 
-      <footer class="settings-modal-footer">
-        <span id="settingsSaveStatus" class="settings-save-status" role="status" aria-live="polite"></span>
-        <div class="settings-modal-footer-actions">
-          <button id="cancelSettingsBtn" type="button" class="btn btn-secondary" data-icon="close" data-tooltip="Đóng" aria-label="Đóng"></button>
-          <button id="saveSettingsBtn" type="button" class="btn btn-primary" data-icon="save" data-tooltip="Lưu cài đặt" aria-label="Lưu cài đặt"></button>
-        </div>
+      <footer class="settings-modal-footer settings-modal-status-footer">
+        <span id="settingsSaveStatus" class="settings-save-status" role="status" aria-live="polite">Tự động lưu khi chỉnh sửa</span>
       </footer>
     </section>
   </div>

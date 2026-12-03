@@ -3637,13 +3637,41 @@ $("floatingJobStopBtn")?.addEventListener("click", async () => {
   }
 });
 
-// Manual Mac / Upload
-$("createManualMacBtn").addEventListener("click", () => {
+function bindModalBackdropClose(modalEl, onClose) {
+  if (!modalEl || typeof onClose !== "function") return;
+  let pressedOnBackdrop = false;
+  modalEl.addEventListener("mousedown", (event) => {
+    pressedOnBackdrop = event.target === modalEl;
+  });
+  modalEl.addEventListener("click", (event) => {
+    if (event.target === modalEl && (pressedOnBackdrop || event.detail === 0)) {
+      onClose();
+    }
+    pressedOnBackdrop = false;
+  });
+}
+
+function openNewBookModal() {
+  const modal = $("newBookModal");
+  if (!modal) return;
   $("newBookTitle").value = "";
   $("newBookAuthor").value = "";
-  $("newBookModal").style.display = "flex";
-});
-$("cancelNewBookBtn").addEventListener("click", () => ($("newBookModal").style.display = "none"));
+  modal.style.display = "flex";
+  modal.setAttribute("aria-hidden", "false");
+  $("newBookTitle")?.focus({ preventScroll: true });
+}
+
+function closeNewBookModal() {
+  const modal = $("newBookModal");
+  if (!modal || modal.style.display === "none") return;
+  modal.style.display = "none";
+  modal.setAttribute("aria-hidden", "true");
+}
+
+// Manual Mac / Upload
+$("createManualMacBtn").addEventListener("click", openNewBookModal);
+$("cancelNewBookBtn").addEventListener("click", closeNewBookModal);
+bindModalBackdropClose($("newBookModal"), closeNewBookModal);
 $("confirmNewBookBtn").addEventListener("click", async () => {
   const title = $("newBookTitle").value.trim() || "Sách Kindle mới";
   const author = $("newBookAuthor").value.trim() || "Unknown";
@@ -3654,7 +3682,7 @@ $("confirmNewBookBtn").addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title, author, reading_direction, source_type: "mac" })
     });
-    $("newBookModal").style.display = "none";
+    closeNewBookModal();
     await selectBook(created.book_id);
     $("manualCaptureDetails").open = true;
     await loadBooks(true);
@@ -3716,9 +3744,7 @@ $("readerBackBtn").addEventListener("click", () => {
 $("readerCoverBtn").addEventListener("click", openReaderCoverDialog);
 $("readerCoverCloseBtn").addEventListener("click", closeReaderCoverDialog);
 $("readerCoverRetryBtn").addEventListener("click", renderReaderCoverDialog);
-$("readerCoverDialog").addEventListener("click", (event) => {
-  if (event.target === $("readerCoverDialog")) closeReaderCoverDialog();
-});
+bindModalBackdropClose($("readerCoverDialog"), closeReaderCoverDialog);
 $("readerCoverFile").addEventListener("change", (event) => {
   uploadReaderCover(event.target.files?.[0]);
 });
@@ -3817,6 +3843,11 @@ document.addEventListener("keydown", (e) => {
         first.focus();
       }
     }
+    return;
+  }
+  if (e.key === "Escape" && $("newBookModal")?.style.display !== "none") {
+    e.preventDefault();
+    closeNewBookModal();
     return;
   }
   if (e.key === "Escape" && $("readerCoverDialog").style.display !== "none") {
@@ -4604,6 +4635,7 @@ function renderAdvancedSystemPromptTab() {
         area.setSelectionRange(start + token.length, start + token.length);
         settingsModalDraft.systemPromptTemplate = area.value;
         syncAdvancedWarningsAndBadge();
+        scheduleSettingsAutoSave(0);
       });
       return btn;
     }));
@@ -4737,19 +4769,52 @@ async function runSettingsStyleQuickTest() {
   }
 }
 
-function setSettingsSaveStatus(message = "", isError = false) {
+let settingsAutoSaveTimer = null;
+let settingsSaveSeq = 0;
+let settingsModalHydrating = false;
+
+function setSettingsSaveStatus(message = "Tự động lưu khi chỉnh sửa", tone = "") {
   const statusEl = $("settingsSaveStatus");
   if (!statusEl) return;
   statusEl.textContent = message;
-  statusEl.classList.toggle("is-error", Boolean(isError && message));
+  statusEl.classList.toggle("is-error", tone === "error");
+  statusEl.classList.toggle("is-saved", tone === "saved");
+}
+
+function clearSettingsAutoSaveTimer() {
+  if (settingsAutoSaveTimer !== null) {
+    clearTimeout(settingsAutoSaveTimer);
+    settingsAutoSaveTimer = null;
+  }
+}
+
+function scheduleSettingsAutoSave(delayMs = 450) {
+  if (settingsModalHydrating) return;
+  const modal = $("settingsModal");
+  if (!modal || modal.style.display === "none") return;
+  clearSettingsAutoSaveTimer();
+  if (delayMs <= 0) {
+    void persistSettingsModal();
+    return;
+  }
+  setSettingsSaveStatus("Đang chờ lưu…");
+  settingsAutoSaveTimer = setTimeout(() => {
+    settingsAutoSaveTimer = null;
+    void persistSettingsModal();
+  }, delayMs);
 }
 
 function closeSettingsModal() {
   const modal = $("settingsModal");
-  if (modal.style.display === "none") return;
+  if (!modal || modal.style.display === "none") return;
+  const hadPendingSave = settingsAutoSaveTimer !== null;
+  clearSettingsAutoSaveTimer();
+  if (hadPendingSave) {
+    void persistSettingsModal();
+  }
   modal.style.display = "none";
   modal.setAttribute("aria-hidden", "true");
-  setSettingsSaveStatus("");
+  setSettingsSaveStatus();
   settingsModalDraft = null;
   const opener = settingsModalOpener;
   settingsModalOpener = null;
@@ -4760,6 +4825,8 @@ async function openSettingsModal(event, initialTab = "general") {
   const modal = $("settingsModal");
   if (!modal) return;
   settingsModalOpener = event?.currentTarget || document.activeElement;
+  settingsModalHydrating = true;
+  clearSettingsAutoSaveTimer();
   try {
     await loadSettings();
     await loadAmazonStatus().catch(() => {});
@@ -4801,7 +4868,7 @@ async function openSettingsModal(event, initialTab = "general") {
     if ($("advancedCompiledPromptOutput")) $("advancedCompiledPromptOutput").hidden = true;
     if ($("styleTestResult")) $("styleTestResult").hidden = true;
     if ($("styleTestStatus")) $("styleTestStatus").hidden = true;
-    setSettingsSaveStatus("");
+    setSettingsSaveStatus();
     selectSettingsTab(initialTab);
 
     modal.style.display = "flex";
@@ -4832,6 +4899,8 @@ async function openSettingsModal(event, initialTab = "general") {
   } catch (err) {
     console.error("Failed to open settings modal:", err);
     alert("Không mở được Cài đặt: " + (err?.message || String(err)));
+  } finally {
+    settingsModalHydrating = false;
   }
 }
 
@@ -4847,30 +4916,35 @@ $("setDefaultTranslationStyle")?.addEventListener("change", (event) => {
   renderDraftStylesList();
   renderDraftStyleEditor();
 });
-$("settingsModal")?.querySelector(".settings-modal-body")?.addEventListener("input", () => setSettingsSaveStatus(""));
-$("settingsModal")?.querySelector(".settings-modal-body")?.addEventListener("change", () => setSettingsSaveStatus(""));
+$("settingsModal")?.querySelector(".settings-modal-body")?.addEventListener("input", (event) => {
+  if (event.target?.closest?.(".style-subpanel")) return;
+  scheduleSettingsAutoSave(450);
+});
+$("settingsModal")?.querySelector(".settings-modal-body")?.addEventListener("change", (event) => {
+  if (event.target?.closest?.(".style-subpanel")) return;
+  scheduleSettingsAutoSave(0);
+});
 $("addCustomStyleBtn")?.addEventListener("click", () => {
-  setSettingsSaveStatus("");
   createDraftCustomStyle(null);
+  scheduleSettingsAutoSave(0);
 });
 $("duplicateStyleBtn")?.addEventListener("click", () => {
-  setSettingsSaveStatus("");
   createDraftCustomStyle(getDraftSelectedStyle());
+  scheduleSettingsAutoSave(0);
 });
 $("setAsDefaultStyleBtn")?.addEventListener("click", () => {
   const st = getDraftSelectedStyle();
   if (!st || !settingsModalDraft) return;
-  setSettingsSaveStatus("");
   settingsModalDraft.defaultStyleId = st.id;
   syncDraftDefaultStyleSelect();
   renderDraftStylesList();
   renderDraftStyleEditor();
+  scheduleSettingsAutoSave(0);
 });
 $("deleteStyleBtn")?.addEventListener("click", () => {
   const st = getDraftSelectedStyle();
   if (!st || st.is_builtin || !settingsModalDraft) return;
   if (!confirm(`Xóa phong cách "${st.name || "này"}"?`)) return;
-  setSettingsSaveStatus("");
   settingsModalDraft.styles = settingsModalDraft.styles.filter((item) => item.id !== st.id);
   if (settingsModalDraft.defaultStyleId === st.id) {
     settingsModalDraft.defaultStyleId = "auto";
@@ -4879,6 +4953,7 @@ $("deleteStyleBtn")?.addEventListener("click", () => {
   syncDraftDefaultStyleSelect();
   renderDraftStylesList();
   renderDraftStyleEditor();
+  scheduleSettingsAutoSave(0);
 });
 for (const [elId, prop] of [
   ["styleEditName", "name"],
@@ -4906,12 +4981,12 @@ $("setSystemPromptTemplate")?.addEventListener("input", (event) => {
 });
 $("resetSystemPromptBtn")?.addEventListener("click", () => {
   if (!settingsModalDraft) return;
-  setSettingsSaveStatus("");
   settingsModalDraft.systemPromptTemplate = "";
   renderAdvancedSystemPromptTab();
   if ($("advancedCompiledPromptOutput") && !$("advancedCompiledPromptOutput").hidden) {
     refreshCompiledPromptPreview("advanced");
   }
+  scheduleSettingsAutoSave(0);
 });
 $("previewAdvancedPromptBtn")?.addEventListener("click", () => refreshCompiledPromptPreview("advanced"));
 
@@ -4922,7 +4997,8 @@ $("quickAmazonBtn").addEventListener("click", () => {
   if (currentView !== "new") switchView("new");
   $("amazonShelfSection")?.scrollIntoView({ behavior: "smooth", block: "start" });
 });
-$("cancelSettingsBtn").addEventListener("click", closeSettingsModal);
+$("closeSettingsHeaderBtn")?.addEventListener("click", closeSettingsModal);
+bindModalBackdropClose($("settingsModal"), closeSettingsModal);
 $("refreshGeminiModelsBtn").addEventListener("click", async () => {
   await loadSubscriptionModelOptions(
     "gemini_sub",
@@ -4959,45 +5035,25 @@ $("loginChatgptSubBtn").addEventListener("click", () => triggerSubLogin("chatgpt
 $("bannerLoginGeminiBtn").addEventListener("click", () => triggerSubLogin("gemini_sub"));
 $("bannerLoginChatgptBtn").addEventListener("click", () => triggerSubLogin("chatgpt_sub"));
 
-$("saveSettingsBtn").addEventListener("click", async () => {
-  const saveButton = $("saveSettingsBtn");
+async function persistSettingsModal() {
+  const seq = ++settingsSaveSeq;
   try {
     let payloadStyles = [];
     let defaultStyleToSave = getDefaultTranslationStyle();
     let systemPromptToSave = settingsData?.system_prompt_template || "";
-    let nextSelectedStyleId = settingsModalDraft?.selectedStyleId || null;
     if (settingsModalDraft) {
       const invalidStyle = settingsModalDraft.styles.find(
         (st) => !st.is_builtin && !(st.name || "").trim()
       );
       if (invalidStyle) {
-        settingsModalDraft.selectedStyleId = invalidStyle.id;
-        selectSettingsTab("styles");
-        renderDraftStylesList();
-        renderDraftStyleEditor();
-        $("styleEditName")?.focus();
-        alert("Tên phong cách dịch không được để trống.");
+        setSettingsSaveStatus("Tên phong cách không được để trống — chưa lưu", "error");
         return;
       }
       systemPromptToSave = getEffectiveDraftSystemTemplate();
-      const warnings = getSystemPromptWarnings(systemPromptToSave);
-      if (warnings.length) {
-        const confirmed = confirm(
-          "System Prompt nâng cao đang có cảnh báo:\n- " +
-            warnings.join("\n- ") +
-            "\n\nBạn vẫn muốn lưu chứ?"
-        );
-        if (!confirmed) {
-          selectSettingsTab("advanced");
-          return;
-        }
-      }
       const chosenDefault = settingsModalDraft.styles.find(
         (st) => st.id === settingsModalDraft.defaultStyleId
       );
       defaultStyleToSave = settingsModalDraft.defaultStyleId;
-      // If a brand-new custom style was set as default, generate stable slug ID on server?
-      // Assign stable client ID now so default_translation_style matches it cleanly on first save!
       payloadStyles = settingsModalDraft.styles
         .filter((st) => !st.is_builtin)
         .map((st) => {
@@ -5011,12 +5067,19 @@ $("saveSettingsBtn").addEventListener("click", async () => {
               .replace(/^-+|-+$/g, "")
               .slice(0, 28) || "style";
             finalId = `custom-${slug}-${Math.random().toString(36).slice(2, 6)}`;
-            if (chosenDefault && chosenDefault.id === st.id) {
+            const prevId = st.id;
+            st.id = finalId;
+            delete st.client_new;
+            if (chosenDefault && chosenDefault.id === prevId) {
               defaultStyleToSave = finalId;
+              settingsModalDraft.defaultStyleId = finalId;
             }
-          }
-          if (st.id === settingsModalDraft.selectedStyleId) {
-            nextSelectedStyleId = finalId;
+            if (settingsModalDraft.selectedStyleId === prevId) {
+              settingsModalDraft.selectedStyleId = finalId;
+            }
+            const itemBtn = $("stylesList")?.querySelector(`.style-list-item[data-style-id="${CSS.escape(prevId)}"]`);
+            if (itemBtn) itemBtn.dataset.styleId = finalId;
+            syncDraftDefaultStyleSelect();
           }
           return {
             id: finalId,
@@ -5028,7 +5091,6 @@ $("saveSettingsBtn").addEventListener("click", async () => {
         });
     }
 
-    if (saveButton) saveButton.disabled = true;
     setSettingsSaveStatus("Đang lưu…");
     await api("/api/settings", {
       method: "PUT",
@@ -5050,38 +5112,19 @@ $("saveSettingsBtn").addEventListener("click", async () => {
         system_prompt_template: systemPromptToSave
       })
     });
+    if (seq !== settingsSaveSeq) return;
     await loadSettings();
-    if (settingsModalDraft) {
-      const refreshedStyles = getAllStyles().map((st) => ({ ...st }));
-      const refreshedDefaultId = getDefaultTranslationStyle();
-      const resolvedSelectedId =
-        nextSelectedStyleId && refreshedStyles.some((st) => st.id === nextSelectedStyleId)
-          ? nextSelectedStyleId
-          : (refreshedDefaultId !== "auto" && refreshedStyles.some((st) => st.id === refreshedDefaultId)
-              ? refreshedDefaultId
-              : (refreshedStyles[0]?.id || "natural"));
-      settingsModalDraft = {
-        styles: refreshedStyles,
-        defaultStyleId: refreshedDefaultId,
-        selectedStyleId: resolvedSelectedId,
-        systemPromptTemplate: settingsData?.system_prompt_template || ""
-      };
-      syncDraftDefaultStyleSelect();
-      renderDraftStylesList();
-      renderDraftStyleEditor();
-      renderAdvancedSystemPromptTab();
-    }
+    if (seq !== settingsSaveSeq) return;
+    await loadAutoTranslationModel().catch(() => {});
     if (currentView === "detail" && currentBookDetail) {
       renderCurrentEditionsMatrix();
     }
-    setSettingsSaveStatus("✅ Đã lưu cài đặt");
+    setSettingsSaveStatus("✅ Đã tự động lưu", "saved");
   } catch (err) {
-    setSettingsSaveStatus(err?.message || "Không thể lưu cài đặt", true);
-    alert(err.message);
-  } finally {
-    if (saveButton) saveButton.disabled = false;
+    if (seq !== settingsSaveSeq) return;
+    setSettingsSaveStatus(err?.message || "Không thể lưu cài đặt", "error");
   }
-});
+}
 
 // Background Poll
 async function pollLoop() {
