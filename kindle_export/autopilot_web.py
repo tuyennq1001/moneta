@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .capture_mac import PageIngestTracker
 from .config import DATA_DIR
-from .models import DirectionType
+from .models import DirectionType, utc_now_iso
 from .storage import (
     BookWorkspace,
     analyze_page_image,
@@ -31,6 +31,10 @@ KINDLE_LIBRARY_CACHE = DATA_DIR / "kindle_library.json"
 CAPTURE_ACTIVITY_PATH = DATA_DIR / "capture_activity.json"
 
 _activity_lock = threading.Lock()
+
+
+class AmazonAuthExpiredError(RuntimeError):
+    """Raised when Kindle redirects to an Amazon sign-in or verification page."""
 
 
 class BrowserProfileSessionManager:
@@ -468,6 +472,240 @@ def _is_auth_redirect(url_str: str) -> bool:
     return any(p in u for p in ("/ap/signin", "/ap/mfa", "/ap/cvf", "/ap/register"))
 
 
+def _normalize_library_entry(raw: dict[str, Any], domain: str) -> dict[str, Any] | None:
+    asin = str(raw.get("asin") or "").strip().upper()
+    if not ASIN_RE.fullmatch(asin):
+        return None
+    title = str(raw.get("title") or "").strip() or asin
+    raw_authors = raw.get("authors")
+    if isinstance(raw_authors, list):
+        author = normalize_kindle_authors([str(a) for a in raw_authors if a])
+        if author == "Unknown":
+            author = ""
+    elif isinstance(raw_authors, str) and raw_authors.strip():
+        author = normalize_kindle_authors([raw_authors.strip()])
+        if author == "Unknown":
+            author = ""
+    else:
+        author = str(raw.get("author") or "").strip()
+
+    cover_url = str(raw.get("cover_url") or raw.get("productUrl") or "").strip()
+    if cover_url and not cover_url.startswith("https://"):
+        cover_url = ""
+
+    origin_type = str(raw.get("origin_type") or raw.get("originType") or "").strip().upper()
+    resource_type = str(raw.get("resource_type") or raw.get("resourceType") or "").strip().upper()
+    is_sample = bool(raw.get("is_sample")) or origin_type == "SAMPLE" or resource_type == "SAMPLE"
+    is_personal_doc = (
+        bool(raw.get("is_personal_doc"))
+        or origin_type in ("PERSONAL_DOCUMENT", "PDOC")
+        or resource_type in ("PERSONAL_DOCUMENT", "PDOC")
+    )
+    is_comic = bool(raw.get("is_comic") or raw.get("mangaOrComicAsin")) or origin_type == "COMICS"
+
+    return {
+        "asin": asin,
+        "title": title,
+        "author": author,
+        "cover_url": cover_url,
+        "domain": domain,
+        "origin_type": origin_type,
+        "resource_type": resource_type,
+        "is_sample": is_sample,
+        "is_personal_doc": is_personal_doc,
+        "is_comic": is_comic,
+    }
+
+
+def _fetch_library_via_api(
+    page,
+    domain: str,
+    stop_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> list[dict[str, Any]]:
+    if not hasattr(page, "evaluate"):
+        return []
+
+    books: list[dict[str, Any]] = []
+    seen_asins: set[str] = set()
+    seen_tokens: set[str] = set()
+    token = ""
+
+    for _ in range(60):
+        if stop_event and stop_event.is_set():
+            break
+        try:
+            payload = page.evaluate(
+                """async (paginationToken) => {
+                  const params = new URLSearchParams({
+                    sortType: 'recency',
+                    querySize: '50'
+                  });
+                  if (paginationToken) {
+                    params.set('paginationToken', paginationToken);
+                  }
+                  const resp = await fetch('/kindle-library/search?' + params.toString(), {
+                    credentials: 'include',
+                    headers: { 'Accept': 'application/json' }
+                  });
+                  if (!resp.ok) return { ok: false, status: resp.status };
+                  const data = await resp.json();
+                  return {
+                    ok: true,
+                    itemsList: Array.isArray(data?.itemsList) ? data.itemsList : [],
+                    paginationToken: data?.paginationToken || ''
+                  };
+                }""",
+                token,
+            )
+        except Exception:
+            break
+
+        if not isinstance(payload, dict) or not payload.get("ok"):
+            break
+
+        raw_items = payload.get("itemsList") or []
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            entry = _normalize_library_entry(raw, domain)
+            if entry and entry["asin"] not in seen_asins:
+                seen_asins.add(entry["asin"])
+                books.append(entry)
+
+        if progress_cb and books:
+            progress_cb(
+                {
+                    "phase": "library",
+                    "message": f"Đang tải tủ sách Kindle… ({len(books)} cuốn)",
+                }
+            )
+
+        next_token = str(payload.get("paginationToken") or "").strip()
+        if not next_token or next_token in seen_tokens:
+            break
+        seen_tokens.add(next_token)
+        token = next_token
+
+    return books
+
+
+def _scrape_library_via_dom(
+    page,
+    domain: str,
+    stop_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> list[dict[str, Any]]:
+    if not hasattr(page, "evaluate"):
+        return []
+
+    _interruptible_wait(page, 1500, stop_event)
+    prev_height = -1
+    prev_count = -1
+    stable_rounds = 0
+
+    for _ in range(30):
+        if stop_event and stop_event.is_set():
+            break
+        try:
+            metrics = page.evaluate(
+                """() => {
+                  window.scrollBy(0, 1100);
+                  const count = document.querySelectorAll('[data-asin], a[href*="asin="], li[id^="library-item-"]').length;
+                  return {
+                    height: document.body ? document.body.scrollHeight : 0,
+                    count
+                  };
+                }"""
+            )
+        except Exception:
+            break
+        height = int(metrics.get("height", 0)) if isinstance(metrics, dict) else 0
+        count = int(metrics.get("count", 0)) if isinstance(metrics, dict) else 0
+        if height == prev_height and count == prev_count:
+            stable_rounds += 1
+            if stable_rounds >= 2:
+                break
+        else:
+            stable_rounds = 0
+        prev_height = height
+        prev_count = count
+        _interruptible_wait(page, 600, stop_event)
+
+    if stop_event and stop_event.is_set():
+        return []
+
+    raw_items = page.evaluate(
+        """() => {
+          const items = [];
+          const seen = new Set();
+          const candidates = document.querySelectorAll('[data-asin], a[href*="asin="], li[id^="library-item-"]');
+          for (const el of candidates) {
+            let asin = el.getAttribute('data-asin') || '';
+            if (!asin && el.getAttribute('href')) {
+              try {
+                const u = new URL(el.getAttribute('href'), location.origin);
+                asin = u.searchParams.get('asin') || '';
+              } catch (_) {}
+            }
+            if (!asin && el.id && el.id.startsWith('library-item-')) {
+              asin = el.id.replace('library-item-', '');
+            }
+            asin = (asin || '').trim().toUpperCase();
+            if (!/^[A-Z0-9]{10}$/.test(asin) || seen.has(asin)) continue;
+            seen.add(asin);
+
+            const titleEl = el.querySelector('[id^="title-"], [class*="title"], h2, h3, p');
+            const authorEl = el.querySelector('[id^="author-"], [class*="author"]');
+            const imgEl = el.querySelector('img');
+            const badgeText = (el.textContent || '').toLowerCase();
+            const is_sample = /\\bsample\\b|サンプル/.test(badgeText);
+            const is_personal_doc = /\\bpersonal\\b|ドキュメント/.test(badgeText);
+            const title = (titleEl?.textContent || el.getAttribute('aria-label') || asin).trim();
+            const author = (authorEl?.textContent || '').trim();
+            const cover_url = imgEl?.src || '';
+            items.push({ asin, title, author, cover_url, is_sample, is_personal_doc });
+          }
+          return items;
+        }"""
+    )
+
+    books: list[dict[str, Any]] = []
+    for it in raw_items or []:
+        if not isinstance(it, dict):
+            continue
+        entry = _normalize_library_entry(it, domain)
+        if entry:
+            books.append(entry)
+    if progress_cb and books:
+        progress_cb({"phase": "library", "message": f"Đã quét {len(books)} sách trên kệ Kindle."})
+    return books
+
+
+def _extract_kindle_library_from_page(
+    page,
+    domain: str,
+    stop_event: threading.Event | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> list[dict[str, Any]]:
+    books = _fetch_library_via_api(page, domain, stop_event=stop_event, progress_cb=progress_cb)
+    if not books and not (stop_event and stop_event.is_set()):
+        books = _scrape_library_via_dom(page, domain, stop_event=stop_event, progress_cb=progress_cb)
+
+    if stop_event and stop_event.is_set():
+        raise RuntimeError("Đã dừng đồng bộ thư viện Kindle.")
+
+    atomic_write_json(
+        KINDLE_LIBRARY_CACHE,
+        {
+            "domain": domain,
+            "synced_at": utc_now_iso(),
+            "books": books,
+        },
+    )
+    return books
+
+
 def open_amazon_login(
     domain: str = "read.amazon.co.jp",
     timeout_sec: int = 300,
@@ -540,14 +778,46 @@ def open_amazon_login(
                         _interruptible_wait(page, 2000, active_stop_event)
                         if active_stop_event.is_set() or page.is_closed():
                             return stopped
+                        library_synced = False
+                        library_count = 0
+                        if hasattr(page, "evaluate"):
+                            if progress_cb:
+                                progress_cb(
+                                    {
+                                        "phase": "library",
+                                        "message": "Đăng nhập thành công! Đang tự động lấy toàn bộ tủ sách Amazon…",
+                                    }
+                                )
+                            try:
+                                synced_books = _extract_kindle_library_from_page(
+                                    page,
+                                    domain,
+                                    stop_event=active_stop_event,
+                                    progress_cb=progress_cb,
+                                )
+                                library_synced = True
+                                library_count = len(synced_books)
+                            except Exception:
+                                if active_stop_event.is_set() or page.is_closed():
+                                    return stopped
+                                library_synced = False
                         if progress_cb:
                             progress_cb(
                                 {
                                     "phase": "login",
-                                    "message": f"Đã lưu phiên đăng nhập Amazon ({domain}) thành công!",
+                                    "message": (
+                                        f"Đã lưu phiên đăng nhập Amazon ({domain}) và đồng bộ {library_count} sách!"
+                                        if library_synced
+                                        else f"Đã lưu phiên đăng nhập Amazon ({domain}) thành công!"
+                                    ),
                                 }
                             )
-                        return {"authenticated": True, "domain": domain}
+                        return {
+                            "authenticated": True,
+                            "domain": domain,
+                            "library_synced": library_synced,
+                            "library_count": library_count,
+                        }
 
                     # The sync API dispatches events during browser calls. The URL and
                     # closed flag stay stale if this thread only calls time.sleep().
@@ -569,11 +839,11 @@ def open_amazon_login(
 
 def sync_kindle_library(
     domain: str = "read.amazon.co.jp",
-    headless: bool = False,
+    headless: bool = True,
     stop_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
     job_id: str = "",
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     session_token, active_stop_event = _acquire_browser_lock(
         operation="library_sync",
         label="Đồng bộ thư viện Kindle",
@@ -605,77 +875,21 @@ def sync_kindle_library(
                 if progress_cb:
                     progress_cb({"phase": "library", "message": "Đang mở thư viện Kindle…"})
                 page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
-                _interruptible_sleep(3.5, active_stop_event)
+                _interruptible_wait(page, 2500, active_stop_event)
                 if active_stop_event.is_set():
                     raise RuntimeError("Đã dừng đồng bộ thư viện Kindle.")
 
                 if _is_auth_redirect(page.url):
-                    raise RuntimeError(
+                    raise AmazonAuthExpiredError(
                         "Phiên đăng nhập Amazon chưa có hoặc đã hết hạn. Hãy bấm '🔑 Đăng nhập Amazon' trước."
                     )
 
-                # Scroll twice to trigger lazy-loaded library tiles
-                for _ in range(2):
-                    if active_stop_event.is_set():
-                        raise RuntimeError("Đã dừng đồng bộ thư viện Kindle.")
-                    page.evaluate("window.scrollBy(0, 900)")
-                    _interruptible_sleep(1.0, active_stop_event)
-
-                if active_stop_event.is_set():
-                    raise RuntimeError("Đã dừng đồng bộ thư viện Kindle.")
-
-                raw_items = page.evaluate(
-                    """() => {
-                      const items = [];
-                      const seen = new Set();
-                      const candidates = document.querySelectorAll('[data-asin], a[href*="asin="], li[id^="library-item-"]');
-                      for (const el of candidates) {
-                        let asin = el.getAttribute('data-asin') || '';
-                        if (!asin && el.getAttribute('href')) {
-                          try {
-                            const u = new URL(el.getAttribute('href'), location.origin);
-                            asin = u.searchParams.get('asin') || '';
-                          } catch (_) {}
-                        }
-                        if (!asin && el.id && el.id.startsWith('library-item-')) {
-                          asin = el.id.replace('library-item-', '');
-                        }
-                        asin = (asin || '').trim().toUpperCase();
-                        if (!/^[A-Z0-9]{10}$/.test(asin) || seen.has(asin)) continue;
-                        seen.add(asin);
-
-                        const titleEl = el.querySelector('[id^="title-"], [class*="title"], h2, h3, p');
-                        const authorEl = el.querySelector('[id^="author-"], [class*="author"]');
-                        const imgEl = el.querySelector('img');
-                        const title = (titleEl?.textContent || el.getAttribute('aria-label') || asin).trim();
-                        const author = (authorEl?.textContent || '').trim();
-                        const cover_url = imgEl?.src || '';
-                        items.push({ asin, title, author, cover_url });
-                      }
-                      return items;
-                    }"""
+                return _extract_kindle_library_from_page(
+                    page,
+                    domain,
+                    stop_event=active_stop_event,
+                    progress_cb=progress_cb,
                 )
-
-                books: list[dict[str, str]] = []
-                for it in raw_items or []:
-                    books.append(
-                        {
-                            "asin": str(it.get("asin", "")).upper(),
-                            "title": str(it.get("title", "")).strip() or str(it.get("asin", "")),
-                            "author": str(it.get("author", "")).strip(),
-                            "cover_url": str(it.get("cover_url", "")).strip(),
-                            "domain": domain,
-                        }
-                    )
-
-                if active_stop_event.is_set():
-                    raise RuntimeError("Đã dừng đồng bộ thư viện Kindle.")
-
-                atomic_write_json(
-                    KINDLE_LIBRARY_CACHE,
-                    {"domain": domain, "books": books},
-                )
-                return books
             finally:
                 try:
                     context.close()
@@ -1147,7 +1361,7 @@ def run_web_autopilot_capture(
     same_limit: int = 3,
     delay: float = 0.8,
     speed_profile: str = "safe",
-    headless: bool = False,
+    headless: bool = True,
     resume: bool = False,
     stop_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
@@ -1330,7 +1544,7 @@ def run_web_autopilot_capture(
                     return {"stopped": True, "saved_pages": 0, "total_pages": len(workspace.list_pages())}
 
                 if _is_auth_redirect(page.url):
-                    raise RuntimeError(
+                    raise AmazonAuthExpiredError(
                         "Phiên đăng nhập Amazon đã hết hạn hoặc chưa đăng nhập. "
                         "Hãy bấm '🔑 Đăng nhập Amazon' trước."
                     )
@@ -1351,7 +1565,7 @@ def run_web_autopilot_capture(
                     return {"stopped": True, "saved_pages": 0, "total_pages": len(workspace.list_pages())}
 
                 if _is_auth_redirect(page.url):
-                    raise RuntimeError(
+                    raise AmazonAuthExpiredError(
                         "Phiên đăng nhập Amazon đã hết hạn hoặc chưa đăng nhập. "
                         "Hãy bấm '🔑 Đăng nhập Amazon' trước."
                     )

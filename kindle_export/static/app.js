@@ -20,9 +20,15 @@ let selectedTargetLang = "vi";
 let selectedSpeedProfile = "safe";
 let translationPanelState = null;
 let translationModelCatalog = {};
+let selectedShelfAsins = new Set();
+let shelfSearchQuery = "";
+let shelfStatusFilter = "all";
+let shelfShowExtras = false;
+let batchQueueState = null;
+let lastBatchSignature = "";
 
 const SPEED_HINTS = {
-  safe: "🛡️ 2.2–4.8s/trang + tự nghỉ 8–15s mỗi 25–40 trang; vừa lật vừa đọc chữ ngầm nên vẫn nhanh & đọc thử được ngay.",
+  safe: "🛡️ 2.2–4.8s/trang + tự nghỉ 8–15s mỗi 25–40 trang; tự giới hạn tối đa 3 cuốn tải mới/ngày (cuốn dư chờ sang ngày mới).",
   balanced: "⚖️ 1.4–2.8s/trang + tự nghỉ 5–9s mỗi 35–50 trang; cân bằng tốc độ và độ an toàn tài khoản.",
   fast: "⚡ 0.7–1.2s/trang, không quãng nghỉ — chỉ nên dùng khi test nhanh vài chục trang đầu."
 };
@@ -154,6 +160,11 @@ function switchView(view) {
 }
 
 function detectKnownBookForInput() {
+  if (selectedShelfAsins.size === 1) {
+    const [onlyAsin] = Array.from(selectedShelfAsins);
+    return getLocalBookByAsin(onlyAsin);
+  }
+  if (selectedShelfAsins.size > 1) return null;
   const raw = ($("autoKindleInput")?.value || "").trim().toUpperCase();
   if (!raw) return null;
   const m = raw.match(/(?:ASIN=|\/DP\/|\/GP\/PRODUCT\/|\/GP\/AW\/D\/|^)([A-Z0-9]{10})(?:[/?#\s]|$)/);
@@ -169,6 +180,14 @@ function syncNewBookWorkflowUI() {
   }
   if ($("autoTranslationOptions")) {
     $("autoTranslationOptions").hidden = !$("autoTranslationAdvanced").checked;
+  }
+  const previewCheck = $("autoTranslationPreview");
+  const previewHint = $("autoTranslationPreviewHint");
+  if (previewCheck) {
+    const multiSelected = selectedShelfAsins.size > 1;
+    previewCheck.disabled = multiSelected;
+    if (multiSelected) previewCheck.checked = false;
+    if (previewHint) previewHint.hidden = !multiSelected;
   }
   document.querySelectorAll(".tr-opt-btn").forEach((btn) => {
     const isYes = btn.dataset.translate === "yes";
@@ -209,6 +228,7 @@ function updateMissingAiBanner() {
   const ready = isProviderReady(chosenProvider);
   const banner = $("missingAiBanner");
   const autoRunBtn = $("autoRunBtn");
+  const selectedCount = selectedShelfAsins.size;
 
   if (!ready && currentView !== "reader") {
     banner.style.display = "flex";
@@ -219,15 +239,24 @@ function updateMissingAiBanner() {
     $("missingAiDesc").textContent =
       "Bạn vẫn có thể tải trang sách về máy trước, rồi đăng nhập Gemini / ChatGPT (hoặc nhập API Key) để tạo .EPUB sau.";
     if (autoRunBtn) {
-      autoRunBtn.textContent = "📥 Tải trang sách về trước";
+      autoRunBtn.textContent =
+        selectedCount > 0
+          ? `📥 Tải ${selectedCount} sách đã chọn`
+          : "📥 Tải trang sách về trước";
     }
   } else {
     banner.style.display = "none";
     if (autoRunBtn) {
       const targetLabel = LANG_META[selectedTargetLang]?.label || selectedTargetLang;
-      autoRunBtn.textContent = translateImmediately
-        ? `⚡ Lấy Bản gốc + Dịch ${targetLabel}`
-        : "⚡ Lấy Bản gốc (.EPUB)";
+      if (selectedCount > 0) {
+        autoRunBtn.textContent = translateImmediately
+          ? `⚡ Xuất & Dịch ${selectedCount} sách đã chọn (${targetLabel})`
+          : `⚡ Xuất ${selectedCount} sách đã chọn (.EPUB)`;
+      } else {
+        autoRunBtn.textContent = translateImmediately
+          ? `⚡ Lấy Bản gốc + Dịch ${targetLabel}`
+          : "⚡ Lấy Bản gốc (.EPUB)";
+      }
     }
   }
 }
@@ -463,10 +492,11 @@ function renderAmazonLoginState() {
   }
   $("retryAmazonLoginBtn").hidden = busy || !failed || !job.request?.domain;
   $("amazonLoginBtn").hidden = busy || !loginRequired;
-  for (const id of ["amazonLoginBtn", "setLoginAmazonJpBtn"]) {
-    $(id).disabled = busy || amazonLibraryPending;
+  for (const id of ["amazonLoginBtn", "setLoginAmazonJpBtn", "shelfEmptyLoginBtn"]) {
+    if ($(id)) $(id).disabled = busy || amazonLibraryPending;
   }
   $("amazonLibraryBtn").disabled = busy || amazonLibraryPending;
+  if ($("shelfEmptySyncBtn")) $("shelfEmptySyncBtn").disabled = busy || amazonLibraryPending;
   syncAmazonCaptureButtons();
 }
 
@@ -476,7 +506,9 @@ async function loadAmazonStatus() {
     const status = await api("/api/amazon/status");
     if (revision !== amazonStatusRevision) return;
     const libraryChanged = JSON.stringify(amazonStatus?.library) !== JSON.stringify(status.library);
+    const batchChanged = JSON.stringify(batchQueueState) !== JSON.stringify(status.batch_queue || null);
     amazonStatus = status;
+    batchQueueState = status.batch_queue || null;
     if (status.auth_job?.status === "failed") amazonLoginRequired = true;
     if (
       status.auth_job?.status === "completed" &&
@@ -485,8 +517,21 @@ async function loadAmazonStatus() {
       amazonLoginRequired = false;
       amazonLoginAttemptId = "";
     }
-    if (libraryChanged) renderLibraryDropdown(status.library?.books || []);
+    const nextSig = (batchQueueState?.items || [])
+      .map((it) => `${it.item_id}:${it.status}:${it.output_epub || ""}`)
+      .join("|");
+    if (nextSig !== lastBatchSignature) {
+      const hadPrev = lastBatchSignature !== "";
+      lastBatchSignature = nextSig;
+      if (hadPrev) {
+        loadBooks(true).catch(() => {});
+      }
+    }
     renderAmazonLoginState();
+    if (libraryChanged || batchChanged) {
+      renderBatchQueue();
+      renderAmazonShelf();
+    }
     const latestAmazonJob = [status.auth_job, status.library_job]
       .filter(Boolean)
       .sort((a, b) => Date.parse(b.updated_at || b.created_at) - Date.parse(a.updated_at || a.created_at))[0];
@@ -548,28 +593,335 @@ async function waitForJobUpdates(job, onUpdate = () => {}) {
   return current;
 }
 
-function renderLibraryDropdown(libBooks) {
-  const sel = $("libraryBookSelect");
-  if (!libBooks || !libBooks.length) {
-    sel.style.display = "none";
+function getLocalBookByAsin(asin) {
+  const norm = String(asin || "").trim().toUpperCase();
+  if (!norm) return null;
+  return books.find((b) => String(b.asin || "").trim().toUpperCase() === norm) || null;
+}
+
+function getActiveBatchItemByAsin(asin) {
+  const norm = String(asin || "").trim().toUpperCase();
+  const items = batchQueueState?.items || [];
+  return (
+    items.find(
+      (it) =>
+        String(it.asin || "").trim().toUpperCase() === norm &&
+        !["completed", "failed", "cancelled"].includes(it.status)
+    ) || null
+  );
+}
+
+function getShelfBookStatus(libBook) {
+  const localBook = getLocalBookByAsin(libBook.asin);
+  const queueItem = getActiveBatchItemByAsin(libBook.asin);
+  const badges = [];
+  let isDownloaded = false;
+
+  if (queueItem) {
+    const qLabels = {
+      queued: ["Trong hàng đợi", "running"],
+      cooldown: ["Đang nghỉ nhịp", "running"],
+      capturing: ["Đang lấy trang", "running"],
+      captured: ["Chờ OCR & dịch", "running"],
+      processing: ["Đang OCR & dịch", "running"],
+      paused_quota: ["Chờ ngày mới", "stopped"],
+      paused_auth: ["Cần đăng nhập", "failed"],
+      paused_user: ["Đã tạm dừng", "stopped"],
+      paused_restart: ["Chờ chạy tiếp", "stopped"]
+    };
+    const [text, cls] = qLabels[queueItem.status] || ["Trong hàng đợi", "running"];
+    badges.push({ text, cls });
+  }
+
+  if (localBook) {
+    const editions = localBook.editions || {};
+    const translatedLangs = Object.keys(editions).filter(
+      (lang) => lang !== "original" && editions[lang]?.ready
+    );
+    const hasOriginal = Boolean(editions.original?.ready);
+    if (translatedLangs.length) {
+      isDownloaded = true;
+      badges.push({
+        text: `✓ Đã dịch ${translatedLangs.map((l) => l.toUpperCase()).join(", ")}`,
+        cls: "completed"
+      });
+    } else if (hasOriginal) {
+      isDownloaded = true;
+      badges.push({ text: "✓ Bản gốc", cls: "completed" });
+    } else if (localBook.capture_state === "complete") {
+      isDownloaded = true;
+      badges.push({ text: `✓ Đã lấy ${localBook.page_count} trang`, cls: "completed" });
+    } else if (localBook.page_count > 0) {
+      badges.push({ text: `Đang tải dở (${localBook.page_count} tr.)`, cls: "stopped" });
+    } else {
+      badges.push({ text: "Chưa tải", cls: "muted" });
+    }
+  } else if (!queueItem) {
+    badges.push({ text: "Chưa tải", cls: "muted" });
+  }
+
+  return { localBook, queueItem, isDownloaded, badges };
+}
+
+function getFilteredShelfBooks() {
+  const libBooks = amazonStatus?.library?.books || [];
+  const q = shelfSearchQuery.trim().toLowerCase();
+  return libBooks.filter((b) => {
+    if (!shelfShowExtras && (b.is_sample || b.is_personal_doc)) return false;
+    const status = getShelfBookStatus(b);
+    if (shelfStatusFilter === "downloaded" && !status.isDownloaded) return false;
+    if (shelfStatusFilter === "not_downloaded" && status.isDownloaded) return false;
+    if (q) {
+      const hay = `${b.title || ""} ${b.author || ""} ${b.asin || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function syncShelfSelectionControls(visibleCount = null) {
+  if ($("shelfSelectionBadge")) {
+    $("shelfSelectionBadge").textContent = `Đã chọn ${selectedShelfAsins.size} cuốn`;
+  }
+  if ($("shelfClearSelectionBtn")) {
+    $("shelfClearSelectionBtn").disabled = selectedShelfAsins.size === 0;
+  }
+  if (visibleCount !== null && $("shelfSelectVisibleBtn")) {
+    $("shelfSelectVisibleBtn").disabled = visibleCount === 0;
+  }
+}
+
+function syncShelfSelectionUI() {
+  syncShelfSelectionControls();
+  const listEl = $("amazonShelfList");
+  if (!listEl) return;
+  listEl.querySelectorAll(".shelf-book-card").forEach((card) => {
+    const asin = String(card.dataset.asin || "").toUpperCase();
+    const isSelected = selectedShelfAsins.has(asin);
+    card.classList.toggle("selected", isSelected);
+    const cb = card.querySelector(".shelf-book-check");
+    if (cb && cb.checked !== isSelected) {
+      cb.checked = isSelected;
+    }
+  });
+}
+
+function renderAmazonShelf() {
+  const listEl = $("amazonShelfList");
+  const toolbarEl = $("shelfToolbar");
+  const emptyEl = $("shelfEmptyState");
+  const metaEl = $("shelfSyncedMeta");
+  if (!listEl || !toolbarEl || !emptyEl) return;
+
+  const libBooks = amazonStatus?.library?.books || [];
+  const hasProfile = Boolean(amazonStatus?.has_profile);
+  const syncedAt = amazonStatus?.library?.synced_at;
+  if (metaEl) {
+    if (libBooks.length > 0) {
+      const timeLabel = syncedAt
+        ? ` · đồng bộ ${SOURCE_VERSION_DATE_FORMATTER.format(new Date(syncedAt))}`
+        : "";
+      metaEl.textContent = `${libBooks.length} cuốn${timeLabel}`;
+    } else {
+      metaEl.textContent = "";
+    }
+  }
+
+  if (!libBooks.length) {
+    toolbarEl.hidden = true;
+    listEl.hidden = true;
+    emptyEl.hidden = false;
+    $("shelfEmptyLoginBtn").hidden = hasProfile;
+    $("shelfEmptySyncBtn").hidden = !hasProfile;
+    $("shelfEmptyText").textContent = hasProfile
+      ? "Chưa có dữ liệu tủ sách. Bấm 'Quét tủ sách ngay' để lấy danh sách sách Kindle của bạn."
+      : "Đăng nhập tài khoản Amazon Nhật để Moneta tự động tải danh sách sách về cho bạn tick chọn.";
     return;
   }
-  sel.style.display = "block";
-  sel.innerHTML =
-    '<option value="">— Chọn nhanh sách từ kệ Amazon của bạn —</option>';
-  for (const b of libBooks) {
-    const opt = document.createElement("option");
-    opt.value = b.asin;
-    opt.dataset.domain = b.domain || "read.amazon.co.jp";
-    opt.textContent = `${b.title}${b.author ? " — " + b.author : ""} (${b.asin})`;
-    sel.appendChild(opt);
+
+  emptyEl.hidden = true;
+  toolbarEl.hidden = false;
+  listEl.hidden = false;
+
+  const extrasCount = libBooks.filter((b) => b.is_sample || b.is_personal_doc).length;
+  if ($("shelfHiddenExtrasCount")) {
+    $("shelfHiddenExtrasCount").textContent =
+      extrasCount > 0 && !shelfShowExtras ? `(đang ẩn ${extrasCount})` : "";
   }
+
+  document.querySelectorAll(".shelf-filter-pill").forEach((pill) => {
+    pill.classList.toggle("active", pill.dataset.filter === shelfStatusFilter);
+  });
+
+  const filtered = getFilteredShelfBooks();
+  syncShelfSelectionControls(filtered.length);
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="shelf-no-match muted-text">Không có cuốn sách nào khớp với bộ lọc hiện tại.</div>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map((b) => {
+      const asin = String(b.asin || "").toUpperCase();
+      const checked = selectedShelfAsins.has(asin);
+      const { localBook, badges } = getShelfBookStatus(b);
+      const safeTitle = escapeHtml(b.title || asin);
+      const safeAuthor = escapeHtml(b.author || "Chưa rõ tác giả");
+      const coverUrl = b.cover_url && /^https:\/\//i.test(b.cover_url) ? escapeHtml(b.cover_url) : "";
+      const initial = escapeHtml((b.title || asin).trim().slice(0, 1).toUpperCase() || "K");
+      const extraTag = b.is_sample
+        ? `<span class="shelf-tag">Đọc thử</span>`
+        : b.is_personal_doc
+        ? `<span class="shelf-tag">Tài liệu</span>`
+        : "";
+      const badgesHtml = badges
+        .map((bg) => `<span class="status-pill ${bg.cls}">${escapeHtml(bg.text)}</span>`)
+        .join("");
+
+      return `
+        <div class="shelf-book-card ${checked ? "selected" : ""}" data-asin="${escapeHtml(asin)}">
+          <input type="checkbox" class="shelf-book-check" data-asin="${escapeHtml(asin)}" ${checked ? "checked" : ""} aria-label="Chọn ${safeTitle}" />
+          <div class="shelf-book-cover">
+            ${
+              coverUrl
+                ? `<img src="${coverUrl}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+                : `<span class="shelf-cover-fallback">${initial}</span>`
+            }
+          </div>
+          <div class="shelf-book-body">
+            <div class="shelf-book-title">${safeTitle}</div>
+            <div class="shelf-book-meta muted-text">${safeAuthor} · ${escapeHtml(asin)}</div>
+            <div class="shelf-book-badges">
+              ${badgesHtml}
+              ${extraTag}
+            </div>
+          </div>
+          ${
+            localBook
+              ? `<button type="button" class="btn btn-secondary btn-sm shelf-open-local-btn" data-book-id="${escapeHtml(localBook.book_id)}" title="Mở chi tiết sách này">Mở →</button>`
+              : ""
+          }
+        </div>
+      `;
+    })
+    .join("");
+
+  listEl.querySelectorAll(".shelf-book-cover img").forEach((img) => {
+    img.addEventListener(
+      "error",
+      () => {
+        const parent = img.parentElement;
+        if (parent) {
+          parent.innerHTML = `<span class="shelf-cover-fallback">📚</span>`;
+        }
+      },
+      { once: true }
+    );
+  });
+}
+
+function renderBatchQueue() {
+  const card = $("batchQueueCard");
+  if (!card) return;
+  const items = batchQueueState?.items || [];
+  if (!items.length) {
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+
+  const status = batchQueueState.status || "idle";
+  const counts = batchQueueState.counts || {};
+  const todayCount = Number(batchQueueState.today_captured_books?.count || 0);
+  const safeLimit = Number(batchQueueState.safe_daily_limit || 3);
+
+  const pillMap = {
+    running: ["Đang chạy", "running"],
+    paused_quota: ["Chờ hạn mức ngày mới", "stopped"],
+    paused_auth: ["Cần đăng nhập Amazon", "failed"],
+    paused_restart: ["Chờ tiếp tục", "stopped"],
+    paused_user: ["Đã tạm dừng", "stopped"],
+    idle: ["Hoàn tất", "completed"]
+  };
+  const [pillText, pillCls] = pillMap[status] || ["Đang chờ", "muted"];
+  $("batchQueueStatusPill").textContent = pillText;
+  $("batchQueueStatusPill").className = `status-pill ${pillCls}`;
+
+  $("batchQueueSummary").textContent =
+    `${counts.completed || 0}/${counts.total || items.length} hoàn tất` +
+    (counts.failed ? ` · ${counts.failed} lỗi` : "") +
+    ` · Đã tải hôm nay: ${todayCount}/${safeLimit} cuốn`;
+
+  const noticeEl = $("batchQueueNotice");
+  let noticeMsg = "";
+  if (batchQueueState.quota_ready_to_resume) {
+    noticeMsg = `Hôm nay bạn đã có lại suất tải an toàn (${todayCount}/${safeLimit}). Bấm "▶ Tiếp tục hàng đợi" để chạy tiếp ${counts.paused || 0} cuốn đang chờ!`;
+  } else if (batchQueueState.pause_reason && status !== "idle") {
+    noticeMsg = batchQueueState.pause_reason;
+  }
+  noticeEl.hidden = !noticeMsg;
+  noticeEl.textContent = noticeMsg;
+
+  $("batchQueueResumeBtn").hidden =
+    !batchQueueState.has_resumable_items || status === "paused_auth" || status === "running";
+  $("batchQueueLoginBtn").hidden = status !== "paused_auth";
+  $("batchQueueStopBtn").hidden = status !== "running";
+  $("batchQueueClearBtn").hidden = (counts.completed || 0) + (counts.failed || 0) === 0;
+
+  const itemStatusMap = {
+    queued: ["Đang chờ", "muted"],
+    cooldown: ["Nghỉ nhịp", "running"],
+    capturing: ["Đang lấy trang", "running"],
+    captured: ["Chờ xử lý", "running"],
+    processing: ["Đang OCR & dịch", "running"],
+    completed: ["Hoàn tất", "completed"],
+    failed: ["Lỗi", "failed"],
+    paused_quota: ["Chờ ngày mới", "stopped"],
+    paused_auth: ["Cần đăng nhập", "failed"],
+    paused_user: ["Tạm dừng", "stopped"],
+    paused_restart: ["Chờ tiếp tục", "stopped"],
+    cancelled: ["Đã hủy", "muted"]
+  };
+
+  $("batchQueueList").innerHTML = items
+    .map((it) => {
+      const [stText, stCls] = itemStatusMap[it.status] || [it.status, "muted"];
+      const canRemove = !["capturing", "processing", "cooldown"].includes(it.status);
+      const localBook = getLocalBookByAsin(it.asin);
+      return `
+        <div class="batch-queue-item" data-item-id="${escapeHtml(it.item_id)}">
+          <div class="batch-item-main">
+            <div class="batch-item-title-row">
+              <strong>${escapeHtml(it.title || it.asin)}</strong>
+              <span class="status-pill ${stCls}">${escapeHtml(stText)}</span>
+            </div>
+            <div class="batch-item-msg muted-text">${escapeHtml(it.error || it.message || "")}</div>
+          </div>
+          <div class="batch-item-actions">
+            ${
+              localBook
+                ? `<button type="button" class="btn btn-secondary btn-sm batch-item-open-btn" data-book-id="${escapeHtml(localBook.book_id)}">Mở</button>`
+                : ""
+            }
+            ${
+              canRemove
+                ? `<button type="button" class="btn btn-secondary btn-sm batch-item-remove-btn" data-item-id="${escapeHtml(it.item_id)}" title="Bỏ khỏi hàng đợi">✕</button>`
+                : ""
+            }
+          </div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 async function loadBooks(keepView = true) {
   const res = await api("/api/books");
   books = res.books || [];
   renderSidebar();
+  renderAmazonShelf();
+  renderBatchQueue();
   if (currentBookId) {
     const stillExists = books.some((b) => b.book_id === currentBookId);
     if (stillExists) {
@@ -1941,9 +2293,155 @@ $("themeToggleBtn").addEventListener("click", () => {
 });
 
 $("navNewBookBtn").addEventListener("click", () => switchView("new"));
-$("toggleShelfBtn").addEventListener("click", () => {
-  const p = $("shelfPanel");
-  p.style.display = p.style.display === "none" ? "flex" : "none";
+$("toggleManualAsinBtn")?.addEventListener("click", () => {
+  const row = $("manualAsinRow");
+  if (!row) return;
+  row.hidden = !row.hidden;
+  $("toggleManualAsinBtn").setAttribute("aria-expanded", String(!row.hidden));
+  if (!row.hidden) $("autoKindleInput")?.focus();
+});
+
+$("shelfSearchInput")?.addEventListener("input", (event) => {
+  shelfSearchQuery = event.currentTarget.value || "";
+  renderAmazonShelf();
+});
+
+document.querySelectorAll(".shelf-filter-pill").forEach((pill) => {
+  pill.addEventListener("click", () => {
+    shelfStatusFilter = pill.dataset.filter || "all";
+    renderAmazonShelf();
+  });
+});
+
+$("shelfShowExtrasCheck")?.addEventListener("change", (event) => {
+  shelfShowExtras = Boolean(event.currentTarget.checked);
+  renderAmazonShelf();
+});
+
+$("shelfSelectVisibleBtn")?.addEventListener("click", () => {
+  for (const b of getFilteredShelfBooks()) {
+    if (b.asin) selectedShelfAsins.add(String(b.asin).toUpperCase());
+  }
+  syncShelfSelectionUI();
+  syncNewBookWorkflowUI();
+});
+
+$("shelfClearSelectionBtn")?.addEventListener("click", () => {
+  selectedShelfAsins.clear();
+  syncShelfSelectionUI();
+  syncNewBookWorkflowUI();
+});
+
+$("amazonShelfList")?.addEventListener("click", (event) => {
+  const openBtn = event.target.closest(".shelf-open-local-btn");
+  if (openBtn) {
+    event.stopPropagation();
+    const bookId = openBtn.dataset.bookId;
+    if (bookId) selectBook(bookId);
+    return;
+  }
+  const card = event.target.closest(".shelf-book-card");
+  if (!card) return;
+  const asin = String(card.dataset.asin || "").toUpperCase();
+  if (!asin) return;
+  if (event.target.matches(".shelf-book-check")) {
+    if (event.target.checked) selectedShelfAsins.add(asin);
+    else selectedShelfAsins.delete(asin);
+  } else {
+    if (selectedShelfAsins.has(asin)) selectedShelfAsins.delete(asin);
+    else selectedShelfAsins.add(asin);
+  }
+  syncShelfSelectionUI();
+  syncNewBookWorkflowUI();
+});
+
+$("shelfEmptyLoginBtn")?.addEventListener("click", () =>
+  triggerAmazonLogin("read.amazon.co.jp")
+);
+$("shelfEmptySyncBtn")?.addEventListener("click", () =>
+  $("amazonLibraryBtn")?.click()
+);
+
+$("batchQueueResumeBtn")?.addEventListener("click", async () => {
+  if (isAmazonLoginBusy()) return;
+  let overrideQuota = false;
+  if (
+    batchQueueState?.status === "paused_quota" &&
+    !batchQueueState?.quota_ready_to_resume
+  ) {
+    const todayCount = Number(batchQueueState?.today_captured_books?.count || 0);
+    const limit = Number(batchQueueState?.safe_daily_limit || 3);
+    const ok = confirm(
+      `Hôm nay bạn đã tải ${todayCount}/${limit} cuốn ở chế độ 🛡️ An toàn.\n` +
+        `Bạn có muốn tiếp tục chạy vượt hạn mức hôm nay không? (Bấm Hủy để chờ sang ngày mới).`
+    );
+    if (!ok) return;
+    overrideQuota = true;
+  }
+  try {
+    batchQueueState = await api("/api/batch-queue/resume", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ override_daily_quota: overrideQuota })
+    });
+    renderBatchQueue();
+    renderAmazonShelf();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+$("batchQueueLoginBtn")?.addEventListener("click", () =>
+  triggerAmazonLogin("read.amazon.co.jp")
+);
+
+$("batchQueueStopBtn")?.addEventListener("click", async () => {
+  try {
+    batchQueueState = await api("/api/batch-queue/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cancel_remaining: false })
+    });
+    renderBatchQueue();
+    renderAmazonShelf();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+$("batchQueueClearBtn")?.addEventListener("click", async () => {
+  try {
+    batchQueueState = await api("/api/batch-queue/clear-finished", {
+      method: "POST"
+    });
+    renderBatchQueue();
+    renderAmazonShelf();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+$("batchQueueList")?.addEventListener("click", async (event) => {
+  const openBtn = event.target.closest(".batch-item-open-btn");
+  if (openBtn) {
+    const bookId = openBtn.dataset.bookId;
+    if (bookId) selectBook(bookId);
+    return;
+  }
+  const removeBtn = event.target.closest(".batch-item-remove-btn");
+  if (removeBtn) {
+    const itemId = removeBtn.dataset.itemId;
+    if (!itemId) return;
+    try {
+      batchQueueState = await api(`/api/batch-queue/items/${encodeURIComponent(itemId)}`, {
+        method: "DELETE"
+      });
+      renderBatchQueue();
+      renderAmazonShelf();
+    } catch (err) {
+      alert(err.message);
+    }
+  }
 });
 
 document.querySelectorAll(".tr-opt-btn").forEach((btn) => {
@@ -2014,15 +2512,6 @@ $("detailProviderSelect").addEventListener("change", () => {
     );
     if (translationPanelState && !translationPanelState.busy) loadTranslationPanelModels();
   }
-});
-
-$("libraryBookSelect").addEventListener("change", () => {
-  const sel = $("libraryBookSelect");
-  if (!sel.value) return;
-  const dom = sel.selectedOptions[0]?.dataset?.domain || $("autoDomainSelect").value;
-  $("autoDomainSelect").value = dom;
-  $("autoKindleInput").value = `https://${dom}/?asin=${sel.value}`;
-  syncNewBookWorkflowUI();
 });
 
 async function triggerAmazonLogin(domain) {
@@ -2097,19 +2586,20 @@ $("stopBrowserSessionBtn").addEventListener("click", async () => {
 $("amazonLibraryBtn").addEventListener("click", async () => {
   if (isAmazonLoginBusy() || amazonLibraryPending) return;
   const domain = $("autoDomainSelect").value;
+  const headless = Boolean($("autoHeadlessCheck")?.checked);
   const btn = $("amazonLibraryBtn");
   amazonLibraryPending = true;
   renderAmazonLoginState();
-  btn.textContent = "⏳ Đang quét...";
+  btn.textContent = "⏳ Đang làm mới...";
   try {
     const job = await api("/api/amazon/library", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ domain })
+      body: JSON.stringify({ domain, headless })
     });
     const finalJob = await waitForJobUpdates(job, (current) => {
       if (current?.status === "running") {
-        btn.textContent = "⏳ Đang quét...";
+        btn.textContent = "⏳ Đang làm mới...";
         $("autoLoginHint").textContent = current.message || "Đang quét thư viện Kindle…";
       }
     });
@@ -2122,8 +2612,8 @@ $("amazonLibraryBtn").addEventListener("click", async () => {
       return;
     }
     const foundBooks = amazonStatus?.library?.books || [];
-    renderLibraryDropdown(foundBooks);
-    $("autoLoginHint").textContent = `Đã tìm thấy ${foundBooks.length} sách trên ${domain}.`;
+    renderAmazonShelf();
+    $("autoLoginHint").textContent = `Đã đồng bộ ${foundBooks.length} sách trên ${domain}.`;
   } catch (err) {
     if (isAmazonSessionError(err.message)) {
       amazonLoginRequired = true;
@@ -2132,53 +2622,122 @@ $("amazonLibraryBtn").addEventListener("click", async () => {
     $("autoLoginHint").textContent = err.message;
   } finally {
     amazonLibraryPending = false;
-    btn.textContent = "🔄 Quét kệ sách";
+    btn.textContent = "🔄 Làm mới tủ sách";
     renderAmazonLoginState();
   }
 });
 
 $("autoRunBtn").addEventListener("click", async () => {
   if (isAmazonLoginBusy()) return;
+
+  const prov = $("autoProviderSelect").value;
+  const captureOnly = !isProviderReady(prov);
+  const mode = translateImmediately ? "translated" : "original";
+  const targetLang = selectedTargetLang || "vi";
+  const sharedPayload = {
+    domain: $("autoDomainSelect").value,
+    direction: $("autoDirectionSelect").value,
+    mode,
+    target_lang: targetLang,
+    provider: prov,
+    translate_model: $("autoTranslationAdvanced").checked
+      ? $("autoTranslationModel").value || null
+      : null,
+    translation_style: $("autoTranslationAdvanced").checked
+      ? $("autoTranslationStyle").value
+      : getDefaultTranslationStyle(),
+    translation_notes: $("autoTranslationAdvanced").checked
+      ? ($("autoTranslationNotes")?.value || "")
+      : "",
+    max_pages: Number($("autoMaxPages").value) || 1000,
+    speed_profile: selectedSpeedProfile,
+    headless: Boolean($("autoHeadlessCheck")?.checked),
+    capture_only: captureOnly
+  };
+
+  if (selectedShelfAsins.size > 0) {
+    const libBooks = amazonStatus?.library?.books || [];
+    const byAsin = new Map(
+      libBooks.map((b) => [String(b.asin || "").toUpperCase(), b])
+    );
+    const chosenBooks = Array.from(selectedShelfAsins).map((asin) => {
+      const info = byAsin.get(asin) || {};
+      return {
+        asin,
+        title: info.title || asin,
+        author: info.author || "",
+        cover_url: info.cover_url || "",
+        domain: info.domain || sharedPayload.domain
+      };
+    });
+
+    if (
+      chosenBooks.length === 1 &&
+      $("autoTranslationAdvanced").checked &&
+      $("autoTranslationPreview").checked
+    ) {
+      const only = chosenBooks[0];
+      if (!confirmDailySafetyIfNeeded(only.asin)) return;
+      try {
+        const res = await api("/api/autopilot/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...sharedPayload,
+            kindle_input: `https://${only.domain}/?asin=${only.asin}`,
+            translation_preview_first: true
+          })
+        });
+        selectedShelfAsins.clear();
+        currentBookId = res.book_id;
+        switchView("detail");
+        await loadBooks(true);
+      } catch (err) {
+        alert(err.message);
+      }
+      return;
+    }
+
+    try {
+      batchQueueState = await api("/api/batch-queue/enqueue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...sharedPayload,
+          books: chosenBooks
+        })
+      });
+      selectedShelfAsins.clear();
+      syncNewBookWorkflowUI();
+      renderBatchQueue();
+      renderAmazonShelf();
+      await loadAmazonStatus();
+      await loadBooks(true);
+      $("batchQueueCard")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (err) {
+      alert(err.message);
+    }
+    return;
+  }
+
   const kindleInput = $("autoKindleInput").value.trim();
   if (!kindleInput) {
-    alert("Hãy dán link sách Kindle hoặc nhập mã ASIN (10 ký tự).");
+    alert("Hãy tick chọn ít nhất 1 cuốn sách từ tủ Amazon, hoặc bấm '🔗 Dán link / ASIN' để nhập thủ công.");
+    if ($("manualAsinRow")) $("manualAsinRow").hidden = false;
     $("autoKindleInput").focus();
     return;
   }
   if (!confirmDailySafetyIfNeeded(kindleInput)) return;
-
-  const prov = $("autoProviderSelect").value;
-  const captureOnly = !isProviderReady(prov);
-
-  const mode = translateImmediately ? "translated" : "original";
-  const targetLang = selectedTargetLang || "vi";
 
   try {
     const res = await api("/api/autopilot/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        ...sharedPayload,
         kindle_input: kindleInput,
-        domain: $("autoDomainSelect").value,
-        direction: $("autoDirectionSelect").value,
-        mode,
-        target_lang: targetLang,
-        provider: prov,
-        translate_model: $("autoTranslationAdvanced").checked
-          ? $("autoTranslationModel").value || null
-          : null,
-        translation_style: $("autoTranslationAdvanced").checked
-          ? $("autoTranslationStyle").value
-          : getDefaultTranslationStyle(),
-        translation_notes: $("autoTranslationAdvanced").checked
-          ? ($("autoTranslationNotes")?.value || "")
-          : "",
         translation_preview_first:
-          $("autoTranslationAdvanced").checked && $("autoTranslationPreview").checked,
-        max_pages: Number($("autoMaxPages").value) || 1000,
-        speed_profile: selectedSpeedProfile,
-        headless: $("autoHeadlessCheck").checked,
-        capture_only: captureOnly
+          $("autoTranslationAdvanced").checked && $("autoTranslationPreview").checked
       })
     });
     currentBookId = res.book_id;
@@ -3603,7 +4162,7 @@ $("quickAiBtn").addEventListener("click", openSettingsModal);
 $("bannerSettingsBtn").addEventListener("click", openSettingsModal);
 $("quickAmazonBtn").addEventListener("click", () => {
   if (currentView !== "new") switchView("new");
-  $("shelfPanel").style.display = "flex";
+  $("amazonShelfSection")?.scrollIntoView({ behavior: "smooth", block: "start" });
 });
 $("cancelSettingsBtn").addEventListener("click", closeSettingsModal);
 $("refreshGeminiModelsBtn").addEventListener("click", async () => {

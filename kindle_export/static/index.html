@@ -101,34 +101,98 @@
 
       <!-- VIEW A: NEW BOOK / AUTOPILOT -->
       <section id="viewNew" class="view-section">
+        <!-- Persistent Batch Queue Card -->
+        <section id="batchQueueCard" class="card batch-queue-card" hidden>
+          <div class="batch-queue-header">
+            <div>
+              <div class="batch-queue-title-row">
+                <h3 id="batchQueueTitle">Hàng đợi xuất sách</h3>
+                <span id="batchQueueStatusPill" class="status-pill">Đang chờ</span>
+              </div>
+              <p id="batchQueueSummary" class="muted-text"></p>
+            </div>
+            <div class="batch-queue-actions">
+              <button id="batchQueueResumeBtn" type="button" class="btn btn-primary btn-sm" hidden>▶ Tiếp tục hàng đợi</button>
+              <button id="batchQueueLoginBtn" type="button" class="btn btn-primary btn-sm" hidden>🔑 Đăng nhập lại Amazon</button>
+              <button id="batchQueueStopBtn" type="button" class="btn btn-danger btn-sm" hidden>⏹ Dừng hàng đợi</button>
+              <button id="batchQueueClearBtn" type="button" class="btn btn-secondary btn-sm" hidden>Xóa mục đã xong</button>
+            </div>
+          </div>
+          <div id="batchQueueNotice" class="batch-queue-notice" role="status" hidden></div>
+          <div id="batchQueueList" class="batch-queue-list"></div>
+        </section>
+
         <div class="card hero-card">
           <div class="hero-header">
             <div>
               <h2>Xuất sách Kindle sang .EPUB</h2>
-              <p class="muted-text">Dán link sách hoặc chọn từ tủ sách Amazon — app tự động lấy trang, dịch (nếu chọn) và đóng gói .EPUB chuẩn Kindle.</p>
+              <p class="muted-text">Đăng nhập Amazon để chọn trực tiếp sách từ tủ sách của bạn — app tự động lấy trang ngầm, dịch (nếu chọn) và đóng gói .EPUB chuẩn Kindle.</p>
             </div>
           </div>
 
-          <div class="url-row">
-            <label class="sr-only" for="autoKindleInput">Link sách Kindle hoặc mã ASIN</label>
-            <input id="autoKindleInput" type="text" placeholder="Dán link sách Kindle hoặc mã ASIN (VD: https://read.amazon.co.jp/?asin=B0873ZP491)" />
-            <button id="toggleShelfBtn" type="button" class="btn btn-secondary">📚 Tủ sách</button>
-          </div>
-
-          <!-- Collapsible Amazon Shelf Panel -->
-          <div id="shelfPanel" class="shelf-panel" style="display:none;">
-            <div class="shelf-top">
-              <select id="autoDomainSelect" hidden>
-                <option value="read.amazon.co.jp">🇯🇵 read.amazon.co.jp (Nhật)</option>
-              </select>
-              <button id="amazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden>🔑 Đăng nhập Amazon</button>
-              <button id="amazonLibraryBtn" type="button" class="btn btn-secondary btn-sm">🔄 Quét kệ sách</button>
+          <!-- Primary Amazon JP Bookshelf Section -->
+          <section id="amazonShelfSection" class="amazon-shelf-section">
+            <div class="shelf-header">
+              <div>
+                <div class="shelf-title-row">
+                  <h3>📚 Tủ sách Amazon Nhật</h3>
+                  <span id="shelfSyncedMeta" class="muted-text"></span>
+                </div>
+              </div>
+              <div class="shelf-header-actions">
+                <select id="autoDomainSelect" hidden>
+                  <option value="read.amazon.co.jp">🇯🇵 read.amazon.co.jp (Nhật)</option>
+                </select>
+                <button id="amazonLoginBtn" type="button" class="btn btn-primary btn-sm" hidden>🔑 Đăng nhập Amazon JP</button>
+                <button id="amazonLibraryBtn" type="button" class="btn btn-secondary btn-sm">🔄 Làm mới tủ sách</button>
+                <button id="toggleManualAsinBtn" type="button" class="btn btn-secondary btn-sm" aria-expanded="false" aria-controls="manualAsinRow">🔗 Dán link / ASIN</button>
+              </div>
             </div>
-            <select id="libraryBookSelect" style="display:none;">
-              <option value="">— Chọn nhanh sách từ kệ Amazon của bạn —</option>
-            </select>
+
             <div id="autoLoginHint" class="muted-text"></div>
-          </div>
+
+            <!-- Collapsible Manual Link / ASIN Fallback -->
+            <div id="manualAsinRow" class="manual-asin-row" hidden>
+              <label class="sr-only" for="autoKindleInput">Link sách Kindle hoặc mã ASIN</label>
+              <input id="autoKindleInput" type="text" placeholder="Dán link sách Kindle hoặc mã ASIN (VD: https://read.amazon.co.jp/?asin=B0873ZP491)" />
+            </div>
+
+            <!-- Empty / Login Callout -->
+            <div id="shelfEmptyState" class="shelf-empty-state" hidden>
+              <p id="shelfEmptyText" class="muted-text"></p>
+              <div class="shelf-empty-actions">
+                <button id="shelfEmptyLoginBtn" type="button" class="btn btn-primary btn-sm" hidden>🔑 Đăng nhập Amazon JP &amp; lấy tủ sách</button>
+                <button id="shelfEmptySyncBtn" type="button" class="btn btn-secondary btn-sm" hidden>🔄 Quét tủ sách ngay</button>
+              </div>
+            </div>
+
+            <!-- Shelf Search, Filter & Selection Controls -->
+            <div id="shelfToolbar" class="shelf-toolbar" hidden>
+              <div class="shelf-toolbar-top">
+                <input id="shelfSearchInput" type="search" class="shelf-search-input" placeholder="Tìm theo tên sách, tác giả hoặc ASIN…" aria-label="Tìm sách trong tủ Amazon" />
+                <div class="segmented-control shelf-filter-group" id="shelfFilterGroup">
+                  <button type="button" class="shelf-filter-pill active" data-filter="all">Tất cả</button>
+                  <button type="button" class="shelf-filter-pill" data-filter="not_downloaded">Chưa tải</button>
+                  <button type="button" class="shelf-filter-pill" data-filter="downloaded">Đã tải</button>
+                </div>
+              </div>
+              <div class="shelf-toolbar-bottom">
+                <label class="checkbox-label shelf-extras-toggle">
+                  <input id="shelfShowExtrasCheck" type="checkbox" />
+                  Hiện bản đọc thử &amp; tài liệu
+                  <span id="shelfHiddenExtrasCount" class="muted-text"></span>
+                </label>
+                <div class="shelf-selection-actions">
+                  <span id="shelfSelectionBadge" class="shelf-selection-badge">Đã chọn 0 cuốn</span>
+                  <button id="shelfSelectVisibleBtn" type="button" class="btn btn-secondary btn-sm">Chọn tất cả đang hiện</button>
+                  <button id="shelfClearSelectionBtn" type="button" class="btn btn-secondary btn-sm" disabled>Bỏ chọn</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Bookshelf Cards List -->
+            <div id="amazonShelfList" class="amazon-shelf-grid" hidden></div>
+          </section>
 
           <!-- Two-step Workflow: Original First, Optional Translation -->
           <div class="workflow-box">
@@ -196,6 +260,7 @@
                     <label class="translation-advanced-check">
                       <input id="autoTranslationPreview" type="checkbox" />
                       Dịch thử trước khi dịch cả sách
+                      <span id="autoTranslationPreviewHint" class="muted-text" hidden>(chỉ áp dụng khi xuất 1 cuốn)</span>
                     </label>
                   </div>
                 </div>
@@ -215,7 +280,7 @@
               <button type="button" class="speed-pill" data-speed="fast">⚡ Nhanh (Test ngắn)</button>
             </div>
             <p id="speedProfileHint" class="muted-text" style="margin-top:6px;">
-              🛡️ 2.2–4.8s/trang + tự nghỉ 8–15s mỗi 25–40 trang; vừa lật vừa đọc chữ ngầm nên vẫn nhanh &amp; đọc thử được ngay.
+              🛡️ 2.2–4.8s/trang + tự nghỉ 8–15s mỗi 25–40 trang; tự giới hạn tối đa 3 cuốn tải mới/ngày (cuốn dư chờ sang ngày mới).
             </p>
           </div>
 
@@ -252,8 +317,8 @@
                 </div>
                 <div class="checkbox-align">
                   <label class="checkbox-label">
-                    <input id="autoHeadlessCheck" type="checkbox" />
-                    Chạy ẩn cửa sổ trình duyệt
+                    <input id="autoHeadlessCheck" type="checkbox" checked />
+                    Chạy ẩn cửa sổ trình duyệt (Khuyên dùng)
                   </label>
                 </div>
               </div>
@@ -578,7 +643,7 @@
             <span id="setAmazonStatus" class="settings-status" role="status" aria-live="polite"></span>
             <div class="settings-account-actions">
               <button id="setLoginAmazonJpBtn" type="button" class="btn btn-secondary btn-sm">🇯🇵 Đăng nhập Amazon JP</button>
-              <button id="setLoginAmazonComBtn" type="button" class="btn btn-secondary btn-sm">🇺🇸 Đăng nhập Amazon.com</button>
+              <button id="setLoginAmazonComBtn" type="button" class="btn btn-secondary btn-sm" hidden>🇺🇸 Đăng nhập Amazon.com</button>
               <button id="setStopAmazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden>Dừng đăng nhập</button>
             </div>
           </div>
