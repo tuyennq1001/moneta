@@ -476,3 +476,136 @@ if (renderCalls !== 1) throw new Error("Expected 1 deferred render after menu cl
 """
     run = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr + run.stdout
+
+
+def test_sidebar_syncs_current_book_and_background_running_books():
+    import subprocess
+
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync("kindle_export/static/app.js", "utf8");
+const syncStart = src.indexOf("function syncBookSummaryIntoSidebar(");
+const syncEnd = src.indexOf("async function refreshCurrentBook()");
+const syncSnippet = src.slice(syncStart, syncEnd);
+const pollStart = src.indexOf("async function pollLoop()");
+const pollEnd = src.indexOf("(async function bootstrap()");
+const pollSnippet = src.slice(pollStart, pollEnd);
+
+let sidebarCalls = 0;
+let booksFetchCalls = 0;
+const ctx = {
+  books: [
+    { book_id: "b1", title: "Book 1", page_count: 10, capture_state: "complete", exports: [], latest_job: { status: "running" } },
+    { book_id: "b2", title: "Book 2", page_count: 0, capture_state: "empty", exports: [], latest_job: { status: "running" } },
+  ],
+  currentBookId: "b1",
+  currentBookDetail: { book_id: "b1", title: "Book 1", page_count: 10, capture_state: "complete", exports: [], latest_job: { status: "completed" } },
+  currentView: "detail",
+  renderSidebar() { sidebarCalls += 1; },
+  async loadAmazonStatus() {},
+  async refreshCurrentBook() {},
+  async loadPreviewData() {},
+  async api(url) {
+    if (url === "/api/books") {
+      booksFetchCalls += 1;
+      return {
+        books: [
+          { book_id: "b1", title: "Book 1", page_count: 10, capture_state: "complete", exports: [], latest_job: { status: "completed" } },
+          { book_id: "b2", title: "Book 2", page_count: 0, capture_state: "empty", exports: [], latest_job: { status: "failed" } },
+        ],
+      };
+    }
+    return {};
+  },
+};
+vm.runInNewContext(syncSnippet + "\\n" + pollSnippet + "; this._sync = syncBookSummaryIntoSidebar; this._poll = pollLoop;", ctx);
+ctx._sync(ctx.currentBookDetail);
+if (ctx.books[0].latest_job.status !== "completed" || sidebarCalls !== 1) {
+  throw new Error("Expected syncBookSummaryIntoSidebar to clear running status and renderSidebar");
+}
+(async () => {
+  await ctx._poll();
+  if (booksFetchCalls !== 1 || ctx.books[1].latest_job.status !== "failed" || sidebarCalls !== 2) {
+    throw new Error("Expected pollLoop to refresh /api/books while another book is running");
+  }
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+    run = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr + run.stdout
+
+
+def test_sample_reader_url_and_wait_diagnostics(tmp_path, monkeypatch):
+    import json
+    import threading
+    import pytest
+    import kindle_export.autopilot_web as aw
+
+    cache_path = tmp_path / "kindle_library.json"
+    cache_path.write_text(
+        json.dumps(
+            {
+                "domain": "read.amazon.co.jp",
+                "books": [
+                    {
+                        "asin": "B00C7PU87G",
+                        "origin_type": "PURCHASE",
+                        "resource_type": "EBOOK_SAMPLE",
+                        "is_sample": False,
+                        "cover_url": "https://m.media-amazon.com/images/I/test.jpg",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(aw, "KINDLE_LIBRARY_CACHE", cache_path)
+    entry = aw._cached_library_entry("B00C7PU87G", "read.amazon.co.jp")
+    assert entry is not None and entry["is_sample"] is True
+    assert aw._build_reader_url("read.amazon.co.jp", "B00C7PU87G", is_sample=True) == (
+        "https://read.amazon.co.jp/?asin=B00C7PU87G&isSample=true"
+    )
+    assert aw._build_reader_url("read.amazon.co.jp", "B00C7PU87G", is_sample=False) == (
+        "https://read.amazon.co.jp/?asin=B00C7PU87G"
+    )
+
+    class _TimeoutError(Exception):
+        pass
+
+    TimeoutErrorCls = type("TimeoutError", (_TimeoutError,), {})
+
+    class _FakeLoc:
+        def __init__(self, count=0):
+            self._count = count
+
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return self._count
+
+        def is_visible(self):
+            return False
+
+        def locator(self, _sel):
+            return _FakeLoc(0)
+
+    class _FakePage:
+        url = "https://read.amazon.co.jp/?asin=B00C7PU87G&isSample=true"
+
+        def wait_for_selector(self, _selector, timeout=0):
+            raise TimeoutErrorCls("timeout")
+
+        def locator(self, _sel):
+            return _FakeLoc(0)
+
+    with pytest.raises(RuntimeError, match="EBOOK_SAMPLE"):
+        aw._wait_for_selector_interruptibly(
+            _FakePage(),
+            "#kr-renderer",
+            0,
+            threading.Event(),
+            is_sample=True,
+            expected_asin="B00C7PU87G",
+        )

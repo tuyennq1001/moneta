@@ -855,8 +855,19 @@ function renderBatchQueue() {
 
   const status = batchQueueState.status || "idle";
   const counts = batchQueueState.counts || {};
+  const completedCount = Number(counts.completed || 0);
+  const failedCount = Number(counts.failed || 0);
   const todayCount = Number(batchQueueState.today_captured_books?.count || 0);
   const safeLimit = Number(batchQueueState.safe_daily_limit || 3);
+
+  const idlePill =
+    completedCount === 0 && failedCount > 0
+      ? ["Thất bại", "failed"]
+      : completedCount > 0 && failedCount > 0
+      ? ["Xong một phần", "stopped"]
+      : completedCount > 0
+      ? ["Hoàn tất", "completed"]
+      : ["Đang chờ", "muted"];
 
   const pillMap = {
     running: ["Đang chạy", "running"],
@@ -864,15 +875,15 @@ function renderBatchQueue() {
     paused_auth: ["Cần đăng nhập Amazon", "failed"],
     paused_restart: ["Chờ tiếp tục", "stopped"],
     paused_user: ["Đã tạm dừng", "stopped"],
-    idle: ["Hoàn tất", "completed"]
+    idle: idlePill
   };
   const [pillText, pillCls] = pillMap[status] || ["Đang chờ", "muted"];
   $("batchQueueStatusPill").textContent = pillText;
   $("batchQueueStatusPill").className = `status-pill ${pillCls}`;
 
   $("batchQueueSummary").textContent =
-    `${counts.completed || 0}/${counts.total || items.length} hoàn tất` +
-    (counts.failed ? ` · ${counts.failed} lỗi` : "") +
+    `${completedCount}/${counts.total || items.length} hoàn tất` +
+    (failedCount ? ` · ${failedCount} lỗi` : "") +
     ` · Đã tải hôm nay: ${todayCount}/${safeLimit} cuốn`;
 
   const noticeEl = $("batchQueueNotice");
@@ -889,7 +900,14 @@ function renderBatchQueue() {
     !batchQueueState.has_resumable_items || status === "paused_auth" || status === "running";
   $("batchQueueLoginBtn").hidden = status !== "paused_auth";
   $("batchQueueStopBtn").hidden = status !== "running";
-  $("batchQueueClearBtn").hidden = (counts.completed || 0) + (counts.failed || 0) === 0;
+  const clearBtn = $("batchQueueClearBtn");
+  clearBtn.hidden = completedCount + failedCount === 0;
+  clearBtn.textContent =
+    completedCount === 0 && failedCount > 0
+      ? "Xóa mục lỗi"
+      : completedCount > 0 && failedCount > 0
+      ? "Xóa mục đã xong / lỗi"
+      : "Xóa mục đã xong";
 
   const itemStatusMap = {
     queued: ["Đang chờ", "muted"],
@@ -1018,6 +1036,34 @@ async function selectBook(bookId) {
   await refreshCurrentBook().catch(() => {});
 }
 
+function syncBookSummaryIntoSidebar(detail) {
+  if (!detail?.book_id) return;
+  const idx = books.findIndex((item) => item.book_id === detail.book_id);
+  if (idx < 0) return;
+  const prev = books[idx];
+  const prevJobStatus = prev.latest_job?.status || null;
+  const nextJobStatus = detail.latest_job?.status || null;
+  const prevExports = prev.exports?.length || 0;
+  const nextExports = detail.exports?.length || 0;
+  const changed =
+    prev.title !== detail.title ||
+    prev.page_count !== detail.page_count ||
+    prev.capture_state !== detail.capture_state ||
+    prevJobStatus !== nextJobStatus ||
+    prevExports !== nextExports;
+  books[idx] = {
+    ...prev,
+    title: detail.title,
+    page_count: detail.page_count,
+    capture_state: detail.capture_state,
+    exports: detail.exports,
+    latest_job: detail.latest_job
+  };
+  if (changed) {
+    renderSidebar();
+  }
+}
+
 async function refreshCurrentBook() {
   if (!currentBookId) return;
   const requestedBookId = currentBookId;
@@ -1025,6 +1071,7 @@ async function refreshCurrentBook() {
     const detail = await api(`/api/books/${encodeURIComponent(requestedBookId)}`);
     if (requestedBookId !== currentBookId) return;
     currentBookDetail = detail;
+    syncBookSummaryIntoSidebar(detail);
     if (currentView === "detail") {
       renderDetailView();
     }
@@ -4358,6 +4405,9 @@ $("saveSettingsBtn").addEventListener("click", async () => {
 async function pollLoop() {
   try {
     await loadAmazonStatus();
+    const hasSidebarRunning = books.some((b) => b.latest_job?.status === "running");
+    let shouldReloadBooks = hasSidebarRunning;
+    let currentChanged = false;
     if (currentBookId) {
       const prevCount = currentBookDetail?.page_count || 0;
       const prevStatus = currentBookDetail?.latest_job?.status;
@@ -4366,13 +4416,18 @@ async function pollLoop() {
       const newCount = currentBookDetail?.page_count || 0;
       const newStatus = currentBookDetail?.latest_job?.status;
       const newExports = currentBookDetail?.exports?.length || 0;
-      if (newCount !== prevCount || newStatus !== prevStatus || newExports !== prevExports) {
-        const res = await api("/api/books");
-        books = res.books || [];
-        renderSidebar();
-        if (currentView === "reader") {
-          await loadPreviewData();
-        }
+      currentChanged =
+        newCount !== prevCount || newStatus !== prevStatus || newExports !== prevExports;
+      if (currentChanged) {
+        shouldReloadBooks = true;
+      }
+    }
+    if (shouldReloadBooks) {
+      const res = await api("/api/books");
+      books = res.books || [];
+      renderSidebar();
+      if (currentChanged && currentView === "reader") {
+        await loadPreviewData();
       }
     }
   } catch (_) {}

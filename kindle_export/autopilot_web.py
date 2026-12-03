@@ -237,13 +237,29 @@ def _interruptible_sleep(total_seconds: float, stop_event: threading.Event) -> N
         stop_event.wait(min(0.25, remaining))
 
 
+def _read_kindle_alert_text(page) -> tuple[str, int]:
+    try:
+        alert = page.locator("ion-alert").first
+        if alert.count() == 0 or not alert.is_visible():
+            return "", 0
+        text = " ".join((alert.inner_text(timeout=1000) or "").split())
+        btn_count = alert.locator("button").count()
+        return text, btn_count
+    except Exception:
+        return "", 0
+
+
 def _wait_for_selector_interruptibly(
     page,
     selector: str,
     timeout_ms: int,
     stop_event: threading.Event,
+    *,
+    is_sample: bool = False,
+    expected_asin: str = "",
 ) -> bool:
     deadline = time.monotonic() + max(0, timeout_ms) / 1000
+    last_alert_text = ""
     while not stop_event.is_set():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -256,9 +272,40 @@ def _wait_for_selector_interruptibly(
                 return False
             if type(exc).__name__ != "TimeoutError":
                 raise
+            if _is_auth_redirect(getattr(page, "url", "")):
+                raise AmazonAuthExpiredError(
+                    "Phiên đăng nhập Amazon đã hết hạn hoặc chưa đăng nhập. "
+                    "Hãy bấm '🔑 Đăng nhập Amazon' trước."
+                ) from exc
+            alert_text, btn_count = _read_kindle_alert_text(page)
+            if alert_text:
+                last_alert_text = alert_text
+                if btn_count >= 2:
+                    try:
+                        page.locator("ion-alert button").first.click(timeout=1500)
+                    except Exception:
+                        pass
     if stop_event.is_set():
         return False
-    raise RuntimeError(f"Không thấy nội dung Kindle sau {timeout_ms // 1000} giây.")
+    timeout_sec = timeout_ms // 1000
+    if is_sample:
+        detail = f" ({last_alert_text})" if last_alert_text else ""
+        raise RuntimeError(
+            f"Không thấy nội dung Kindle sau {timeout_sec} giây. "
+            "Sách này được Amazon đánh dấu là bản đọc thử (EBOOK_SAMPLE) — "
+            f"hãy kiểm tra xem bạn đã mua bản đầy đủ trên Amazon chưa{detail}."
+        )
+    if last_alert_text:
+        raise RuntimeError(
+            f"Không thấy nội dung Kindle sau {timeout_sec} giây (Kindle báo: {last_alert_text})."
+        )
+    current_url = str(getattr(page, "url", "") or "")
+    if expected_asin and "read.amazon." in current_url and expected_asin.upper() not in current_url.upper():
+        raise RuntimeError(
+            f"Không thấy nội dung Kindle sau {timeout_sec} giây "
+            f"(Kindle đã chuyển hướng khỏi sách về {current_url})."
+        )
+    raise RuntimeError(f"Không thấy nội dung Kindle sau {timeout_sec} giây.")
 
 DOMAIN_MAP = {
     "amazon.co.jp": "read.amazon.co.jp",
@@ -397,28 +444,39 @@ def normalize_kindle_authors(raw_authors: list[str] | None) -> str:
     return ", ".join(names) if names else "Unknown"
 
 
-def _cached_library_cover_url(asin: str, domain: str) -> str:
+def _cached_library_entry(asin: str, domain: str) -> dict[str, Any] | None:
     if not KINDLE_LIBRARY_CACHE.is_file():
-        return ""
+        return None
     try:
         data = json.loads(KINDLE_LIBRARY_CACHE.read_text(encoding="utf-8"))
         if str(data.get("domain") or "") != domain:
-            return ""
+            return None
         for book in data.get("books", []):
-            if str(book.get("asin") or "").upper() == asin.upper():
-                url = str(book.get("cover_url") or "").strip()
-                host = urlparse(url).hostname or ""
-                is_amazon_image_host = (
-                    host == "amazon.com"
-                    or host.endswith(".amazon.com")
-                    or host == "media-amazon.com"
-                    or host.endswith(".media-amazon.com")
-                )
-                if url.startswith("https://") and is_amazon_image_host:
-                    return url
+            if isinstance(book, dict) and str(book.get("asin") or "").upper() == asin.upper():
+                return apply_library_book_flags(book)
     except Exception:
         pass
-    return ""
+    return None
+
+
+def _build_reader_url(domain: str, asin: str, is_sample: bool = False) -> str:
+    base = f"https://{domain}/?asin={asin}"
+    return f"{base}&isSample=true" if is_sample else base
+
+
+def _cached_library_cover_url(asin: str, domain: str) -> str:
+    book = _cached_library_entry(asin, domain)
+    if not book:
+        return ""
+    url = str(book.get("cover_url") or "").strip()
+    host = urlparse(url).hostname or ""
+    is_amazon_image_host = (
+        host == "amazon.com"
+        or host.endswith(".amazon.com")
+        or host == "media-amazon.com"
+        or host.endswith(".media-amazon.com")
+    )
+    return url if url.startswith("https://") and is_amazon_image_host else ""
 
 
 def extract_render_tar_metadata(tar_bytes: bytes) -> dict[str, Any]:
@@ -1478,6 +1536,8 @@ def run_web_autopilot_capture(
                 ],
             )
             try:
+                cached_entry = _cached_library_entry(asin, domain)
+                is_sample_book = bool(cached_entry and cached_entry.get("is_sample"))
                 cached_cover_url = _cached_library_cover_url(asin, domain)
                 if cached_cover_url and not (workspace.assets_dir / "custom_cover.jpg").is_file():
                     try:
@@ -1564,7 +1624,7 @@ def run_web_autopilot_capture(
 
                 page.add_locator_handler(page.locator("ion-alert"), _dismiss_alert)
 
-                reader_url = f"https://{domain}/?asin={asin}"
+                reader_url = _build_reader_url(domain, asin, is_sample=is_sample_book)
                 page.goto(reader_url, wait_until="domcontentloaded", timeout=45000)
                 _interruptible_wait(page, 1500, active_stop_event)
                 if active_stop_event.is_set():
@@ -1584,6 +1644,8 @@ def run_web_autopilot_capture(
                     f"{img_selector}, #kr-renderer canvas, #kr-renderer",
                     45000,
                     active_stop_event,
+                    is_sample=is_sample_book,
+                    expected_asin=asin,
                 )
                 if not selector_ready:
                     return {"stopped": True, "saved_pages": 0, "total_pages": len(workspace.list_pages())}
