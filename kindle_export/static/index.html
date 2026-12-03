@@ -38,7 +38,6 @@
             <span id="aiLabel">AI: Chưa kết nối</span>
           </button>
         </div>
-        <div id="sidebarJobStatus" class="sidebar-job-status" role="status" hidden></div>
         <div class="sidebar-footer-actions">
           <button id="themeToggleBtn" type="button" class="btn-icon theme-toggle-btn" title="Chuyển sang giao diện sáng" aria-label="Chuyển sang giao diện sáng">
             <svg id="themeIconSun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -854,6 +853,25 @@
       </footer>
     </section>
   </div>
+
+  <!-- Floating Global Job Status Bar (Bottom-Right) -->
+  <aside id="floatingJobBar" class="floating-job-bar" role="status" aria-live="polite" hidden>
+    <div class="floating-job-top">
+      <button id="floatingJobJumpBtn" type="button" class="floating-job-jump" title="Mở cuốn sách đang chạy">
+        <span class="floating-job-dot" aria-hidden="true"></span>
+        <span id="floatingJobTitle" class="floating-job-title">Đang xử lý…</span>
+      </button>
+      <div class="floating-job-top-actions">
+        <span id="floatingJobMoreBadge" class="floating-job-more" hidden></span>
+        <span id="floatingJobCounter" class="floating-job-counter"></span>
+        <button id="floatingJobStopBtn" type="button" class="btn btn-danger btn-sm floating-job-stop" title="Dừng tiến trình đang chạy">⏹ Dừng</button>
+      </div>
+    </div>
+    <div id="floatingJobMessage" class="floating-job-message"></div>
+    <div class="floating-job-progress-track">
+      <div id="floatingJobProgressBar" class="floating-job-progress-fill" style="width:0%"></div>
+    </div>
+  </aside>
 
   <script src="/app.js?v=1.0.17"></script>
 </body>
