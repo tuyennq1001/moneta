@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ebooklib import epub
 
-from .models import DocumentBlock, MergedDocument, OutputMode, TranslatedDocument
+from .models import DocumentBlock, MergedDocument, OutputMode, TranslatedDocument, utc_now_iso
 from .storage import BookWorkspace, atomic_write_json, document_fingerprint, slugify
 from .toc_utils import DEFAULT_INTRO_TITLES, group_blocks_into_chapters, load_book_toc_context
 
@@ -290,6 +290,7 @@ def build_epub_file(
 
     toc_source_blocks: list[DocumentBlock] | None = None
     translated_title = ""
+    original_manifest_extra: dict[str, object] = {}
     if mode == "translated":
         tr_path = translated_doc_override or workspace.translated_doc_path(target_lang)
         if not tr_path.exists():
@@ -366,6 +367,29 @@ def build_epub_file(
         source_format = m_doc.source_format
         source_version_id = m_doc.source_version_id or f"ocr-{source_fingerprint[:16]}"
         suffix_tag = f"original-{lang_code}"
+        ocr_summary = (
+            workspace.summarize_ocr_models()
+            if not m_doc.ocr_model
+            else {
+                "provider": m_doc.ocr_provider,
+                "model": m_doc.ocr_model,
+                "models": m_doc.ocr_models,
+            }
+        )
+        original_manifest_extra = {
+            "ocr_provider": str(ocr_summary.get("provider") or m_doc.ocr_provider or ""),
+            "ocr_model": str(ocr_summary.get("model") or m_doc.ocr_model or ""),
+            "ocr_models": list(ocr_summary.get("models") or m_doc.ocr_models or []),
+            "source_label": m_doc.source_label
+            or (
+                "Markdown"
+                if source_format == "markdown"
+                else "EPUB"
+                if source_format == "epub"
+                else "OCR"
+            ),
+            "created_at": utc_now_iso(),
+        }
 
     if not blocks:
         raise RuntimeError("Không có nội dung văn bản hay hình ảnh nào để đóng gói EPUB.")
@@ -545,6 +569,7 @@ def build_epub_file(
                 "author": book_author,
                 "mode": mode,
                 "language": lang_code,
+                **original_manifest_extra,
             },
         )
     finally:

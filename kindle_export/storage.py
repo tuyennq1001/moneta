@@ -8,6 +8,7 @@ import shutil
 import threading
 import unicodedata
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -277,6 +278,32 @@ class BookWorkspace:
 
     def ocr_cache_path(self, page_path: Path) -> Path:
         return self.ocr_cache_dir / f"{page_path.stem}.json"
+
+    def summarize_ocr_models(self) -> dict[str, Any]:
+        if not self.ocr_cache_dir.is_dir():
+            return {"provider": "", "model": "", "models": []}
+        provider_counts: Counter[str] = Counter()
+        model_counts: Counter[str] = Counter()
+        for path in sorted(self.ocr_cache_dir.glob("*.json"), key=natural_sort_key):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            provider = str(raw.get("provider") or "").strip()
+            model = str(raw.get("model") or "").strip()
+            if provider:
+                provider_counts[provider] += 1
+            if model:
+                model_counts[model] += 1
+        models = [model for model, _ in model_counts.most_common()]
+        primary_provider = provider_counts.most_common(1)[0][0] if provider_counts else ""
+        return {
+            "provider": primary_provider,
+            "model": ", ".join(models),
+            "models": models,
+        }
 
     def translation_cache_dir(self, target_lang: str) -> Path:
         safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", target_lang.lower()) or "vi"
@@ -913,6 +940,7 @@ class BookWorkspace:
                 lang = f.stem.replace("translated_", "", 1)
                 translations.append(lang)
         exports = []
+        source_doc: MergedDocument | None = None
         source_fingerprint = ""
         source_language = ""
         source_blocks = []
@@ -925,7 +953,7 @@ class BookWorkspace:
                 source_language = _normalize_lang_code(source_doc.detected_language) or "en"
                 source_fingerprint = document_fingerprint(source_doc.blocks)
             except Exception:
-                pass
+                source_doc = None
         translated_docs: dict[str, TranslatedDocument] = {}
         for lang in translations:
             try:
@@ -991,21 +1019,74 @@ class BookWorkspace:
                         language=source_language,
                     )
                     if is_current and not editions["original"]["ready"]:
+                        manifest_data: dict[str, Any] = {}
+                        manifest_file = ep.with_suffix(".json")
+                        if manifest_file.is_file():
+                            try:
+                                loaded_manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+                                if isinstance(loaded_manifest, dict):
+                                    manifest_data = loaded_manifest
+                            except Exception:
+                                manifest_data = {}
+                        ocr_model = str(
+                            manifest_data.get("ocr_model")
+                            or (source_doc.ocr_model if source_doc else "")
+                        ).strip()
+                        ocr_provider = str(
+                            manifest_data.get("ocr_provider")
+                            or (source_doc.ocr_provider if source_doc else "")
+                        ).strip()
+                        if not ocr_model:
+                            ocr_summary = self.summarize_ocr_models()
+                            ocr_model = str(ocr_summary.get("model") or "")
+                            if not ocr_provider:
+                                ocr_provider = str(ocr_summary.get("provider") or "")
+                        orig_source_label = str(
+                            manifest_data.get("source_label")
+                            or (source_doc.source_label if source_doc else "")
+                            or (
+                                "Markdown"
+                                if source_doc and source_doc.source_format == "markdown"
+                                else "EPUB"
+                                if source_doc and source_doc.source_format == "epub"
+                                else "OCR"
+                            )
+                        )
+                        orig_updated_at = (
+                            manifest_data.get("created_at")
+                            or (source_doc.created_at if source_doc and source_doc.created_at else "")
+                            or ep.stat().st_mtime
+                        )
                         editions["original"] = {
                             "ready": True,
                             "filename": ep.name,
                             "size_kb": size_kb,
+                            "provider": ocr_provider,
+                            "model": ocr_model,
+                            "source_label": orig_source_label,
+                            "updated_at": orig_updated_at,
                         }
                 else:
                     m_lang = re.search(r"_([a-z]{2,3})(?:_([a-z0-9-]+))?$", stem)
                     if m_lang:
                         lang_k = m_lang.group(1)
                         version = known_history.get(ep.name, {})
+                        translation_id = str(version.get("translation_id") or "")
+                        can_preview = bool(
+                            (
+                                translation_id
+                                and (
+                                    self.translation_version_document_path(lang_k, translation_id).is_file()
+                                    or self.translation_run_document_path(translation_id).is_file()
+                                )
+                            )
+                            or self.translated_doc_path(lang_k).is_file()
+                        )
                         history_entry = {
                             "filename": ep.name,
                             "size_kb": size_kb,
                             "updated_at": version.get("created_at") or ep.stat().st_mtime,
-                            "translation_id": version.get("translation_id", ""),
+                            "translation_id": translation_id,
                             "provider": version.get("provider", ""),
                             "model": version.get("model", ""),
                             "source_version_id": version.get("source_version_id", ""),
@@ -1014,6 +1095,7 @@ class BookWorkspace:
                             or version.get("translation_style", ""),
                             "style_name": version.get("translation_style_name", ""),
                             "prompt_hash": version.get("prompt_hash", ""),
+                            "can_preview": can_preview,
                         }
                         editions.setdefault(
                             lang_k,
@@ -1038,15 +1120,16 @@ class BookWorkspace:
                                 language=lang_k,
                             )
                             if is_current:
-                                editions[lang_k] = {
-                                    "ready": True,
-                                    "filename": ep.name,
-                                    "size_kb": size_kb,
-                                    "history": [history_entry],
-                                    "source_version_id": translated_doc.source_version_id
-                                    if translated_doc
-                                    else "",
-                                }
+                                editions[lang_k].update(
+                                    {
+                                        "ready": True,
+                                        "filename": ep.name,
+                                        "size_kb": size_kb,
+                                        "source_version_id": translated_doc.source_version_id
+                                        if translated_doc
+                                        else "",
+                                    }
+                                )
 
         for lang, translated_doc in translated_docs.items():
             editions.setdefault(lang, {"ready": False, "filename": "", "size_kb": 0})

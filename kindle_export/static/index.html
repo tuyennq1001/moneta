@@ -20,9 +20,8 @@
           </div>
           <div class="brand-sub">Xuất &amp; dịch sách Kindle</div>
         </div>
+        <button id="navNewBookBtn" type="button" class="btn btn-primary btn-sm brand-home-btn" data-icon="home" data-tooltip="Home" aria-label="Home"></button>
       </div>
-
-      <button id="navNewBookBtn" class="btn btn-primary btn-block">🏠 Home</button>
 
       <div class="sidebar-section-label">Thư viện sách</div>
       <div id="bookList" class="book-list"></div>
@@ -39,7 +38,7 @@
           </button>
         </div>
         <div class="sidebar-footer-actions">
-          <button id="themeToggleBtn" type="button" class="btn-icon theme-toggle-btn" title="Chuyển sang giao diện sáng" aria-label="Chuyển sang giao diện sáng">
+          <button id="themeToggleBtn" type="button" class="btn-icon theme-toggle-btn" data-tooltip="Chuyển sang giao diện sáng" aria-label="Chuyển sang giao diện sáng">
             <svg id="themeIconSun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="4"></circle>
               <path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"></path>
@@ -48,20 +47,7 @@
               <path d="M20.9 13A8.5 8.5 0 0 1 11 3.1 8.5 8.5 0 1 0 20.9 13Z"></path>
             </svg>
           </button>
-          <button id="openSettingsBtn" type="button" class="btn-icon settings-trigger-btn" title="Cài đặt" aria-label="Cài đặt">
-            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="21" y1="4" x2="14" y2="4"></line>
-              <line x1="10" y1="4" x2="3" y2="4"></line>
-              <line x1="21" y1="12" x2="12" y2="12"></line>
-              <line x1="8" y1="12" x2="3" y2="12"></line>
-              <line x1="21" y1="20" x2="16" y2="20"></line>
-              <line x1="12" y1="20" x2="3" y2="20"></line>
-              <circle cx="12" cy="4" r="2"></circle>
-              <circle cx="10" cy="12" r="2"></circle>
-              <circle cx="14" cy="20" r="2"></circle>
-            </svg>
-            <span>Cài đặt</span>
-          </button>
+          <button id="openSettingsBtn" type="button" class="btn-icon settings-trigger-btn" data-icon="sliders" data-tooltip="Cài đặt" aria-label="Cài đặt"></button>
         </div>
       </div>
     </aside>
@@ -70,8 +56,8 @@
     <main class="main-panel">
       <section id="amazonLoginBanner" class="card banner-warn" hidden>
         <strong id="amazonLoginMessage" role="status"></strong>
-        <button id="stopAmazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden>Dừng đăng nhập</button>
-        <button id="retryAmazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden>Thử đăng nhập lại</button>
+        <button id="stopAmazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden data-icon="stop" data-tooltip="Dừng đăng nhập" aria-label="Dừng đăng nhập"></button>
+        <button id="retryAmazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden data-icon="refresh" data-tooltip="Thử đăng nhập lại" aria-label="Thử đăng nhập lại"></button>
       </section>
 
       <!-- Global Missing AI Warning Banner -->
@@ -81,9 +67,9 @@
           <p id="missingAiDesc" class="banner-desc">Bạn vẫn có thể tải trang sách về máy trước, rồi đăng nhập Gemini / ChatGPT (hoặc nhập API Key) để tạo .EPUB sau.</p>
         </div>
         <div class="banner-actions">
-          <button id="bannerLoginGeminiBtn" type="button" class="btn btn-primary btn-sm">🔑 Đăng nhập Gemini</button>
-          <button id="bannerLoginChatgptBtn" type="button" class="btn btn-secondary btn-sm">💬 Đăng nhập ChatGPT</button>
-          <button id="bannerSettingsBtn" type="button" class="btn btn-secondary btn-sm">Nhập API Key</button>
+          <button id="bannerLoginGeminiBtn" type="button" class="btn btn-primary btn-sm" data-icon="sparkles" data-tooltip="Đăng nhập Gemini" aria-label="Đăng nhập Gemini"></button>
+          <button id="bannerLoginChatgptBtn" type="button" class="btn btn-secondary btn-sm" data-icon="chat" data-tooltip="Đăng nhập ChatGPT" aria-label="Đăng nhập ChatGPT"></button>
+          <button id="bannerSettingsBtn" type="button" class="btn btn-secondary btn-sm" data-icon="key" data-tooltip="Nhập API Key" aria-label="Nhập API Key"></button>
         </div>
       </section>
 
@@ -94,7 +80,7 @@
           <p id="browserSessionDetails" class="banner-desc"></p>
         </div>
         <div class="banner-actions">
-          <button id="stopBrowserSessionBtn" type="button" class="btn btn-danger btn-sm">⏹ Dừng phiên Kindle</button>
+          <button id="stopBrowserSessionBtn" type="button" class="btn btn-danger btn-sm" data-icon="stop" data-tooltip="Dừng phiên Kindle" aria-label="Dừng phiên Kindle"></button>
         </div>
       </section>
 
@@ -111,10 +97,10 @@
               <p id="batchQueueSummary" class="muted-text"></p>
             </div>
             <div class="batch-queue-actions">
-              <button id="batchQueueResumeBtn" type="button" class="btn btn-primary btn-sm" hidden>▶ Tiếp tục hàng đợi</button>
-              <button id="batchQueueLoginBtn" type="button" class="btn btn-primary btn-sm" hidden>🔑 Đăng nhập lại Amazon</button>
-              <button id="batchQueueStopBtn" type="button" class="btn btn-danger btn-sm" hidden>⏹ Dừng hàng đợi</button>
-              <button id="batchQueueClearBtn" type="button" class="btn btn-secondary btn-sm" hidden>Xóa mục đã xong</button>
+              <button id="batchQueueResumeBtn" type="button" class="btn btn-primary btn-sm" hidden data-icon="play" data-tooltip="Tiếp tục hàng đợi" aria-label="Tiếp tục hàng đợi"></button>
+              <button id="batchQueueLoginBtn" type="button" class="btn btn-primary btn-sm" hidden data-icon="key" data-tooltip="Đăng nhập lại Amazon" aria-label="Đăng nhập lại Amazon"></button>
+              <button id="batchQueueStopBtn" type="button" class="btn btn-danger btn-sm" hidden data-icon="stop" data-tooltip="Dừng hàng đợi" aria-label="Dừng hàng đợi"></button>
+              <button id="batchQueueClearBtn" type="button" class="btn btn-secondary btn-sm" hidden data-icon="clearList" data-tooltip="Xóa mục đã xong" aria-label="Xóa mục đã xong"></button>
             </div>
           </div>
           <div id="batchQueueNotice" class="batch-queue-notice" role="status" hidden></div>
@@ -142,9 +128,9 @@
                 <select id="autoDomainSelect" hidden>
                   <option value="read.amazon.co.jp">🇯🇵 read.amazon.co.jp (Nhật)</option>
                 </select>
-                <button id="amazonLoginBtn" type="button" class="btn btn-primary btn-sm" hidden>🔑 Đăng nhập Amazon JP</button>
-                <button id="amazonLibraryBtn" type="button" class="btn btn-secondary btn-sm">🔄 Làm mới tủ sách</button>
-                <button id="toggleManualAsinBtn" type="button" class="btn btn-secondary btn-sm" aria-expanded="false" aria-controls="manualAsinRow">🔗 Dán link / ASIN</button>
+                <button id="amazonLoginBtn" type="button" class="btn btn-primary btn-sm" hidden data-icon="key" data-tooltip="Đăng nhập Amazon JP" aria-label="Đăng nhập Amazon JP"></button>
+                <button id="amazonLibraryBtn" type="button" class="btn btn-secondary btn-sm" data-icon="refresh" data-tooltip="Làm mới tủ sách" aria-label="Làm mới tủ sách"></button>
+                <button id="toggleManualAsinBtn" type="button" class="btn btn-secondary btn-sm" aria-expanded="false" aria-controls="manualAsinRow" data-icon="link" data-tooltip="Dán link / ASIN" aria-label="Dán link / ASIN"></button>
               </div>
             </div>
 
@@ -160,8 +146,8 @@
             <div id="shelfEmptyState" class="shelf-empty-state" hidden>
               <p id="shelfEmptyText" class="muted-text"></p>
               <div class="shelf-empty-actions">
-                <button id="shelfEmptyLoginBtn" type="button" class="btn btn-primary btn-sm" hidden>🔑 Đăng nhập Amazon JP &amp; lấy tủ sách</button>
-                <button id="shelfEmptySyncBtn" type="button" class="btn btn-secondary btn-sm" hidden>🔄 Quét tủ sách ngay</button>
+                <button id="shelfEmptyLoginBtn" type="button" class="btn btn-primary btn-sm" hidden data-icon="key" data-tooltip="Đăng nhập Amazon JP &amp; lấy tủ sách" aria-label="Đăng nhập Amazon JP &amp; lấy tủ sách"></button>
+                <button id="shelfEmptySyncBtn" type="button" class="btn btn-secondary btn-sm" hidden data-icon="refresh" data-tooltip="Quét tủ sách ngay" aria-label="Quét tủ sách ngay"></button>
               </div>
             </div>
 
@@ -183,8 +169,8 @@
                 </label>
                 <div class="shelf-selection-actions">
                   <span id="shelfSelectionBadge" class="shelf-selection-badge">Đã chọn 0 cuốn</span>
-                  <button id="shelfSelectVisibleBtn" type="button" class="btn btn-secondary btn-sm">Chọn tất cả đang hiện</button>
-                  <button id="shelfClearSelectionBtn" type="button" class="btn btn-secondary btn-sm" disabled>Bỏ chọn</button>
+                  <button id="shelfSelectVisibleBtn" type="button" class="btn btn-secondary btn-sm" data-icon="checkAll" data-tooltip="Chọn tất cả đang hiện" aria-label="Chọn tất cả đang hiện"></button>
+                  <button id="shelfClearSelectionBtn" type="button" class="btn btn-secondary btn-sm" disabled data-icon="clearSelection" data-tooltip="Bỏ chọn" aria-label="Bỏ chọn"></button>
                 </div>
               </div>
             </div>
@@ -239,7 +225,7 @@
                       <select id="autoTranslationModel"></select>
                       <div class="auto-translation-model-footer">
                         <small id="autoTranslationModelStatus" class="muted-text"></small>
-                        <button id="refreshAutoTranslationModelsBtn" type="button" class="btn btn-secondary btn-sm" aria-label="Tải lại danh sách model">↻ Tải lại</button>
+                        <button id="refreshAutoTranslationModelsBtn" type="button" class="btn btn-secondary btn-sm" data-icon="refresh" data-tooltip="Tải lại danh sách model" aria-label="Tải lại danh sách model"></button>
                       </div>
                     </div>
                     <div class="auto-translation-style-field">
@@ -294,7 +280,7 @@
                 <option value="gemini">🔑 Google Gemini API Key</option>
               </select>
             </div>
-            <button id="autoRunBtn" type="button" class="btn btn-primary btn-lg">⚡ Xuất ra .EPUB</button>
+            <button id="autoRunBtn" type="button" class="btn btn-primary btn-lg" data-icon="sparkles" data-tooltip="Xuất ra .EPUB" aria-label="Xuất ra .EPUB"></button>
           </div>
 
           <!-- Advanced Collapsible Options (no Chrome Extension clutter) -->
@@ -323,7 +309,7 @@
               </div>
               <div class="alt-sources-row">
                 <span class="muted-text">Hoặc tạo sách thủ công không qua Kindle Web:</span>
-                <button id="createManualMacBtn" type="button" class="btn btn-secondary btn-sm">💻 Tạo sách chụp từ App Kindle Mac / Ảnh sẵn</button>
+                <button id="createManualMacBtn" type="button" class="btn btn-secondary btn-sm" data-icon="laptop" data-tooltip="Tạo sách chụp từ App Kindle Mac / Ảnh sẵn" aria-label="Tạo sách chụp từ App Kindle Mac / Ảnh sẵn"></button>
               </div>
             </div>
           </details>
@@ -334,7 +320,7 @@
       <section id="viewDetail" class="view-section" style="display:none;">
         <div id="detailLoadError" class="card banner-warn detail-load-error" role="status" hidden>
           <span id="detailLoadErrorText"></span>
-          <button id="retryDetailLoadBtn" type="button" class="btn btn-secondary btn-sm">↻ Tải lại</button>
+          <button id="retryDetailLoadBtn" type="button" class="btn btn-secondary btn-sm" data-icon="refresh" data-tooltip="Tải lại" aria-label="Tải lại"></button>
         </div>
 
         <!-- Book Header -->
@@ -342,7 +328,7 @@
           <div id="detailTitleDisplay" class="detail-title-wrap">
             <div class="detail-title-row">
               <h2 id="detailTitleText">Tên sách</h2>
-              <button id="editMetaToggleBtn" type="button" class="btn-icon" title="Sửa thông tin">✎ Sửa</button>
+              <button id="editMetaToggleBtn" type="button" class="btn-icon" data-icon="edit" data-tooltip="Sửa thông tin" aria-label="Sửa thông tin"></button>
             </div>
             <p id="detailSubtext" class="muted-text"></p>
           </div>
@@ -356,13 +342,13 @@
               <option value="left">⬅️ Trái (Nhật dọc)</option>
               <option value="right">➡️ Phải (Ngang)</option>
             </select>
-            <button id="saveMetaBtn" type="button" class="btn btn-primary btn-sm">Lưu</button>
-            <button id="cancelEditMetaBtn" type="button" class="btn btn-secondary btn-sm">Hủy</button>
+            <button id="saveMetaBtn" type="button" class="btn btn-primary btn-sm" data-icon="check" data-tooltip="Lưu" aria-label="Lưu"></button>
+            <button id="cancelEditMetaBtn" type="button" class="btn btn-secondary btn-sm" data-icon="close" data-tooltip="Hủy" aria-label="Hủy"></button>
           </div>
 
           <div class="detail-header-actions">
-            <button id="openReaderBtn" type="button" class="btn btn-secondary">👁 Đọc thử</button>
-            <button id="deleteBookBtn" type="button" class="btn btn-danger-outline btn-sm">🗑 Xóa</button>
+            <button id="openReaderBtn" type="button" class="btn btn-secondary" data-icon="eye" data-tooltip="Đọc thử" aria-label="Đọc thử"></button>
+            <button id="deleteBookBtn" type="button" class="btn btn-danger-outline btn-sm" data-icon="trash" data-tooltip="Xóa sách" aria-label="Xóa sách"></button>
           </div>
         </header>
 
@@ -375,10 +361,10 @@
             </div>
             <div class="job-actions">
               <span id="jobTokenBadge" class="token-badge">0 tokens</span>
-              <button id="livePreviewWhileRunningBtn" type="button" class="btn btn-secondary btn-sm">👁 Đọc thử phần đã xong</button>
-              <button id="reviewTranslationPreviewBtn" type="button" class="btn btn-secondary btn-sm" style="display:none;">👁 Xem bản dịch thử</button>
-              <button id="resumeJobBtn" type="button" class="btn btn-primary btn-sm" style="display:none;" title="Chạy tiếp từ chỗ đã dừng. Phần đã xử lý/dịch xong được giữ nguyên, không tốn thêm.">▶ Tiếp tục</button>
-              <button id="stopJobBtn" type="button" class="btn btn-danger btn-sm">⏹ Dừng</button>
+              <button id="livePreviewWhileRunningBtn" type="button" class="btn btn-secondary btn-sm" data-icon="eye" data-tooltip="Đọc thử phần đã xong" aria-label="Đọc thử phần đã xong"></button>
+              <button id="reviewTranslationPreviewBtn" type="button" class="btn btn-secondary btn-sm" style="display:none;" data-icon="sparkles" data-tooltip="Xem bản dịch thử" aria-label="Xem bản dịch thử"></button>
+              <button id="resumeJobBtn" type="button" class="btn btn-primary btn-sm" style="display:none;" data-icon="play" data-tooltip="Chạy tiếp từ chỗ đã dừng (không tốn thêm token phần đã xong)" aria-label="Tiếp tục"></button>
+              <button id="stopJobBtn" type="button" class="btn btn-danger btn-sm" data-icon="stop" data-tooltip="Dừng tiến trình" aria-label="Dừng tiến trình"></button>
             </div>
           </div>
           <div class="progress-track">
@@ -397,9 +383,9 @@
             <p id="partialDescription" class="banner-desc">Hãy lấy nốt các trang còn lại để hoàn tất Bản gốc trước khi dịch sang ngôn ngữ khác.</p>
           </div>
           <div class="banner-actions">
-            <button id="resumeCaptureBtn" type="button" class="btn btn-primary btn-sm">▶ Lấy nốt các trang còn lại</button>
-            <button id="forceCreateEpubBtn" type="button" class="btn btn-secondary btn-sm" style="display:none;">Tạo EPUB dù còn cảnh báo</button>
-            <button id="partialViewImagesBtn" type="button" class="btn btn-secondary btn-sm">👁 Xem trang hiện có</button>
+            <button id="resumeCaptureBtn" type="button" class="btn btn-primary btn-sm" data-icon="play" data-tooltip="Lấy nốt các trang còn lại" aria-label="Lấy nốt các trang còn lại"></button>
+            <button id="forceCreateEpubBtn" type="button" class="btn btn-secondary btn-sm" style="display:none;" data-icon="alertCheck" data-tooltip="Tạo EPUB dù còn cảnh báo" aria-label="Tạo EPUB dù còn cảnh báo"></button>
+            <button id="partialViewImagesBtn" type="button" class="btn btn-secondary btn-sm" data-icon="image" data-tooltip="Xem trang hiện có" aria-label="Xem trang hiện có"></button>
           </div>
         </section>
 
@@ -450,8 +436,8 @@
                   Lấy nối tiếp trang đã có
                 </label>
                 <div class="btn-group">
-                  <button id="macQuickTestBtn" type="button" class="btn btn-secondary btn-sm">Thử 5 trang</button>
-                  <button id="macStartBtn" type="button" class="btn btn-primary btn-sm">▶ Chụp Kindle Mac</button>
+                  <button id="macQuickTestBtn" type="button" class="btn btn-secondary btn-sm" data-icon="fastForward" data-tooltip="Thử chụp 5 trang" aria-label="Thử chụp 5 trang"></button>
+                  <button id="macStartBtn" type="button" class="btn btn-primary btn-sm" data-icon="camera" data-tooltip="Chụp Kindle Mac" aria-label="Chụp Kindle Mac"></button>
                 </div>
               </div>
             </div>
@@ -460,7 +446,7 @@
               <h4>📁 Tải ảnh trang sách sẵn có</h4>
               <div class="upload-bar">
                 <input id="uploadInput" type="file" accept="image/png,image/jpeg,image/webp" multiple />
-                <button id="uploadBtn" type="button" class="btn btn-secondary btn-sm">Tải ảnh lên</button>
+                <button id="uploadBtn" type="button" class="btn btn-secondary btn-sm" data-icon="upload" data-tooltip="Tải ảnh lên" aria-label="Tải ảnh lên"></button>
               </div>
             </div>
           </div>
@@ -471,13 +457,13 @@
       <section id="viewReader" class="view-section" style="display:none;">
         <div class="reader-toolbar card">
           <div class="reader-left">
-            <button id="readerBackBtn" type="button" class="btn btn-secondary btn-sm">← Quay lại</button>
+            <button id="readerBackBtn" type="button" class="btn btn-secondary btn-sm" data-icon="arrowLeft" data-tooltip="Quay lại" aria-label="Quay lại"></button>
             <div class="reader-book-info">
               <strong id="readerBookTitle">Tên sách</strong>
               <span id="readerPartialPill" class="status-pill running" style="display:none;">Đang cập nhật</span>
-              <button id="readerCoverBtn" type="button" class="btn btn-secondary btn-sm">▣ Xem bìa</button>
+              <button id="readerCoverBtn" type="button" class="btn btn-secondary btn-sm" data-icon="image" data-tooltip="Xem bìa EPUB" aria-label="Xem bìa EPUB"></button>
             </div>
-            <a id="readerDownloadBtn" class="btn btn-primary btn-sm" href="#" download style="display:none;">Lưu .EPUB</a>
+            <a id="readerDownloadBtn" class="btn btn-primary btn-sm" href="#" download style="display:none;" data-icon="download" data-tooltip="Lưu .EPUB" aria-label="Lưu .EPUB"></a>
           </div>
 
           <div class="reader-modes">
@@ -489,26 +475,26 @@
           </div>
 
           <div class="reader-right">
-            <button id="readerTocToggleBtn" type="button" class="btn btn-secondary btn-sm" aria-pressed="true">Mục lục</button>
+            <button id="readerTocToggleBtn" type="button" class="btn btn-secondary btn-sm" aria-pressed="true" data-icon="list" data-tooltip="Mục lục" aria-label="Mục lục"></button>
             <details class="reader-menu">
-              <summary class="btn btn-secondary btn-sm">Hiển thị</summary>
+              <summary class="btn btn-secondary btn-sm" data-icon="sliders" data-tooltip="Hiển thị" aria-label="Hiển thị"></summary>
               <div class="reader-menu-content">
-                <button id="readerLayoutBtn" type="button" class="btn btn-secondary btn-sm" title="Chuyển giữa đọc ngang và cuộn dọc">Đọc ngang</button>
-                <button id="readerSpreadBtn" type="button" class="btn btn-secondary btn-sm">1 trang</button>
-                <button id="readerFontMinusBtn" type="button" class="btn btn-secondary btn-sm" aria-label="Giảm cỡ chữ">A-</button>
-                <button id="readerFontPlusBtn" type="button" class="btn btn-secondary btn-sm" aria-label="Tăng cỡ chữ">A+</button>
+                <button id="readerLayoutBtn" type="button" class="btn btn-secondary btn-sm" data-icon="openBook" data-tooltip="Đọc ngang (bấm để đổi Cuộn dọc)" aria-label="Đọc ngang"></button>
+                <button id="readerSpreadBtn" type="button" class="btn btn-secondary btn-sm" data-icon="columns" data-tooltip="Đang hiện 1 trang (bấm để đổi 2 trang)" aria-label="1 trang"></button>
+                <button id="readerFontMinusBtn" type="button" class="btn btn-secondary btn-sm" data-icon="fontMinus" data-tooltip="Giảm cỡ chữ" aria-label="Giảm cỡ chữ"></button>
+                <button id="readerFontPlusBtn" type="button" class="btn btn-secondary btn-sm" data-icon="fontPlus" data-tooltip="Tăng cỡ chữ" aria-label="Tăng cỡ chữ"></button>
               </div>
             </details>
             <details class="reader-menu reader-edit-menu">
-              <summary class="btn btn-secondary btn-sm">Sửa bản dịch</summary>
+              <summary class="btn btn-secondary btn-sm" data-icon="edit" data-tooltip="Sửa bản dịch" aria-label="Sửa bản dịch"></summary>
               <div class="reader-menu-content">
             <input id="readerFindText" type="search" placeholder="Tìm trong bản dịch" aria-label="Tìm nội dung cần thay thế" />
             <input id="readerReplaceText" type="text" placeholder="Thay bằng" aria-label="Nội dung thay thế" />
-            <button id="readerReplaceAllBtn" type="button" class="btn btn-secondary btn-sm">Thay tất cả</button>
-            <button id="readerAuditRepairBtn" type="button" class="btn btn-secondary btn-sm" title="AI rà các đoạn còn chữ Nhật, giữ tên riêng và câu trích dẫn có chủ ý">🌐 Rà & sửa</button>
+            <button id="readerReplaceAllBtn" type="button" class="btn btn-secondary btn-sm" data-icon="checkAll" data-tooltip="Thay tất cả" aria-label="Thay tất cả"></button>
+            <button id="readerAuditRepairBtn" type="button" class="btn btn-secondary btn-sm" data-icon="wand" data-tooltip="AI rà các đoạn còn chữ Nhật, giữ tên riêng và câu trích dẫn có chủ ý" aria-label="Rà &amp; sửa"></button>
               </div>
             </details>
-            <button id="readerRefreshBtn" type="button" class="btn btn-secondary btn-sm" title="Làm mới nội dung mới nhất">🔄</button>
+            <button id="readerRefreshBtn" type="button" class="btn btn-secondary btn-sm" data-icon="refresh" data-tooltip="Làm mới nội dung mới nhất" aria-label="Làm mới nội dung mới nhất"></button>
           </div>
         </div>
 
@@ -527,14 +513,14 @@
               <button id="readerTapNext" type="button" class="reader-tap-zone right" title="Trang sau (→)" aria-label="Trang sau">›</button>
             </div>
             <div id="readerPageNav" class="reader-page-nav">
-              <button id="readerPrevPageBtn" type="button" class="btn btn-secondary btn-sm">◀ Trang trước</button>
+              <button id="readerPrevPageBtn" type="button" class="btn btn-secondary btn-sm" data-icon="chevronLeft" data-tooltip="Trang trước" aria-label="Trang trước"></button>
               <div class="reader-page-meta">
                 <span id="readerPageIndicator" class="reader-page-indicator">Trang 1 / 1</span>
                 <div class="reader-page-progress-track">
                   <div id="readerPageProgressFill" class="reader-page-progress-fill" style="width:0%"></div>
                 </div>
               </div>
-              <button id="readerNextPageBtn" type="button" class="btn btn-secondary btn-sm">Trang sau ▶</button>
+              <button id="readerNextPageBtn" type="button" class="btn btn-secondary btn-sm" data-icon="chevronRight" data-tooltip="Trang sau" aria-label="Trang sau"></button>
             </div>
           </div>
         </div>
@@ -542,9 +528,9 @@
         <!-- Image Reader Shell -->
         <div id="readerImagesShell" class="reader-images-shell card" style="display:none;">
           <div class="img-nav-bar">
-            <button id="imgPrevBtn" type="button" class="btn btn-secondary btn-sm">◀ Trang trước</button>
+            <button id="imgPrevBtn" type="button" class="btn btn-secondary btn-sm" data-icon="chevronLeft" data-tooltip="Trang trước" aria-label="Trang trước"></button>
             <select id="imgPageSelect"></select>
-            <button id="imgNextBtn" type="button" class="btn btn-secondary btn-sm">Trang sau ▶</button>
+            <button id="imgNextBtn" type="button" class="btn btn-secondary btn-sm" data-icon="chevronRight" data-tooltip="Trang sau" aria-label="Trang sau"></button>
           </div>
           <div class="img-stage">
             <img id="readerMainImg" src="" alt="Trang sách" />
@@ -559,14 +545,14 @@
                 <h2 id="readerCoverTitle">Ảnh bìa EPUB</h2>
                 <p id="readerCoverMetadata" class="muted-text"></p>
               </div>
-              <button id="readerCoverCloseBtn" type="button" class="btn btn-secondary btn-sm" aria-label="Đóng">✕</button>
+              <button id="readerCoverCloseBtn" type="button" class="btn btn-secondary btn-sm" data-icon="close" data-tooltip="Đóng" aria-label="Đóng"></button>
             </div>
             <div id="readerCoverLoading" class="cover-dialog-state" style="display:none;">Đang tải ảnh bìa…</div>
             <div id="readerCoverEmpty" class="cover-dialog-state" style="display:none;">Chưa có ảnh bìa. Chọn ảnh để dùng cho các phiên bản sách.</div>
             <img id="readerCoverImage" class="reader-cover-image" alt="Ảnh bìa sẽ dùng khi xuất EPUB" style="display:none;" />
             <p id="readerCoverError" class="cover-dialog-error" role="status" style="display:none;"></p>
-            <button id="readerCoverRetryBtn" type="button" class="btn btn-secondary btn-sm" style="display:none;">Thử tải lại</button>
-            <label class="btn btn-primary btn-sm cover-file-label" for="readerCoverFile">Chọn / thay ảnh bìa</label>
+            <button id="readerCoverRetryBtn" type="button" class="btn btn-secondary btn-sm" style="display:none;" data-icon="refresh" data-tooltip="Thử tải lại" aria-label="Thử tải lại"></button>
+            <label class="btn btn-primary btn-sm cover-file-label" for="readerCoverFile" data-icon="upload" data-tooltip="Chọn / thay ảnh bìa" aria-label="Chọn / thay ảnh bìa"></label>
             <input id="readerCoverFile" type="file" accept="image/jpeg,image/png,image/webp" hidden />
           </section>
         </div>
@@ -588,8 +574,8 @@
         <option value="right">➡️ Lật sang Phải (Sách tiếng Anh / chữ ngang)</option>
       </select>
       <div class="modal-actions">
-        <button id="cancelNewBookBtn" type="button" class="btn btn-secondary">Hủy</button>
-        <button id="confirmNewBookBtn" type="button" class="btn btn-primary">Tạo sách</button>
+        <button id="cancelNewBookBtn" type="button" class="btn btn-secondary" data-icon="close" data-tooltip="Hủy" aria-label="Hủy"></button>
+        <button id="confirmNewBookBtn" type="button" class="btn btn-primary" data-icon="check" data-tooltip="Tạo sách" aria-label="Tạo sách"></button>
       </div>
     </div>
   </div>
@@ -641,9 +627,9 @@
           <div class="settings-account-row">
             <span id="setAmazonStatus" class="settings-status" role="status" aria-live="polite"></span>
             <div class="settings-account-actions">
-              <button id="setLoginAmazonJpBtn" type="button" class="btn btn-secondary btn-sm">🇯🇵 Đăng nhập Amazon JP</button>
-              <button id="setLoginAmazonComBtn" type="button" class="btn btn-secondary btn-sm" hidden>🇺🇸 Đăng nhập Amazon.com</button>
-              <button id="setStopAmazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden>Dừng đăng nhập</button>
+              <button id="setLoginAmazonJpBtn" type="button" class="btn btn-secondary btn-sm" data-icon="key" data-tooltip="Đăng nhập Amazon JP" aria-label="Đăng nhập Amazon JP"></button>
+              <button id="setLoginAmazonComBtn" type="button" class="btn btn-secondary btn-sm" hidden data-icon="key" data-tooltip="Đăng nhập Amazon.com" aria-label="Đăng nhập Amazon.com"></button>
+              <button id="setStopAmazonLoginBtn" type="button" class="btn btn-secondary btn-sm" hidden data-icon="stop" data-tooltip="Dừng đăng nhập" aria-label="Dừng đăng nhập"></button>
             </div>
           </div>
         </section>
@@ -666,8 +652,8 @@
                 <span id="setGeminiModelStatus" class="muted-text" role="status" aria-live="polite"></span>
               </div>
               <div class="settings-provider-actions">
-                <button id="refreshGeminiModelsBtn" type="button" class="btn btn-secondary btn-sm">Tải model</button>
-                <button id="loginGeminiSubBtn" type="button" class="btn btn-secondary btn-sm">Mở Gemini App</button>
+                <button id="refreshGeminiModelsBtn" type="button" class="btn btn-secondary btn-sm" data-icon="refresh" data-tooltip="Tải model" aria-label="Tải model"></button>
+                <button id="loginGeminiSubBtn" type="button" class="btn btn-secondary btn-sm" data-icon="externalLink" data-tooltip="Mở Gemini App" aria-label="Mở Gemini App"></button>
               </div>
             </section>
             <section class="settings-provider-card" aria-labelledby="settingsChatgptTitle">
@@ -682,8 +668,8 @@
                 <span id="setChatgptModelStatus" class="muted-text" role="status" aria-live="polite"></span>
               </div>
               <div class="settings-provider-actions">
-                <button id="refreshChatgptModelsBtn" type="button" class="btn btn-secondary btn-sm">Tải model</button>
-                <button id="loginChatgptSubBtn" type="button" class="btn btn-secondary btn-sm">Đăng nhập ChatGPT</button>
+                <button id="refreshChatgptModelsBtn" type="button" class="btn btn-secondary btn-sm" data-icon="refresh" data-tooltip="Tải model" aria-label="Tải model"></button>
+                <button id="loginChatgptSubBtn" type="button" class="btn btn-secondary btn-sm" data-icon="chat" data-tooltip="Đăng nhập ChatGPT" aria-label="Đăng nhập ChatGPT"></button>
               </div>
             </section>
           </div>
@@ -733,7 +719,7 @@
                 <label for="setDefaultTranslationStyle">Phong cách mặc định toàn cục</label>
                 <select id="setDefaultTranslationStyle"></select>
               </div>
-              <button id="addCustomStyleBtn" type="button" class="btn btn-primary btn-sm">+ Tạo phong cách mới</button>
+              <button id="addCustomStyleBtn" type="button" class="btn btn-primary btn-sm" data-icon="plus" data-tooltip="Tạo phong cách mới" aria-label="Tạo phong cách mới"></button>
             </div>
             <p class="muted-text" style="margin:8px 0 0;font-size:12px;">
               Các mẫu mặc định ở chế độ chỉ đọc để tránh ghi đè khi cập nhật. Bấm <strong>Nhân bản để sửa</strong> nếu muốn tùy biến từ mẫu có sẵn.
@@ -747,9 +733,9 @@
               <div class="style-editor-head">
                 <span id="styleEditorBadge" class="style-badge">Mặc định</span>
                 <div class="style-editor-actions">
-                  <button id="duplicateStyleBtn" type="button" class="btn btn-secondary btn-sm">Nhân bản để sửa</button>
-                  <button id="setAsDefaultStyleBtn" type="button" class="btn btn-secondary btn-sm">Đặt làm mặc định</button>
-                  <button id="deleteStyleBtn" type="button" class="btn btn-danger-outline btn-sm" hidden>Xóa</button>
+                  <button id="duplicateStyleBtn" type="button" class="btn btn-secondary btn-sm" data-icon="copy" data-tooltip="Nhân bản để sửa" aria-label="Nhân bản để sửa"></button>
+                  <button id="setAsDefaultStyleBtn" type="button" class="btn btn-secondary btn-sm" data-icon="star" data-tooltip="Đặt làm mặc định" aria-label="Đặt làm mặc định"></button>
+                  <button id="deleteStyleBtn" type="button" class="btn btn-danger-outline btn-sm" hidden data-icon="trash" data-tooltip="Xóa phong cách" aria-label="Xóa phong cách"></button>
                 </div>
               </div>
 
@@ -775,7 +761,7 @@
                 <div class="style-subpanel-body">
                   <div class="compiled-prompt-bar">
                     <span id="compiledPromptHash" class="muted-text"></span>
-                    <button id="refreshCompiledPromptBtn" type="button" class="btn btn-secondary btn-sm">↻ Cập nhật xem trước</button>
+                    <button id="refreshCompiledPromptBtn" type="button" class="btn btn-secondary btn-sm" data-icon="refresh" data-tooltip="Cập nhật xem trước" aria-label="Cập nhật xem trước"></button>
                   </div>
                   <div id="compiledPromptWarnings" class="prompt-warnings-box" role="alert" hidden></div>
                   <pre id="compiledPromptOutput" class="compiled-prompt-pre"></pre>
@@ -794,7 +780,7 @@
                         <option value="ja">🇯🇵 Tiếng Nhật</option>
                       </select>
                     </div>
-                    <button id="runStyleQuickTestBtn" type="button" class="btn btn-primary btn-sm">▶ Thử dịch đoạn này</button>
+                    <button id="runStyleQuickTestBtn" type="button" class="btn btn-primary btn-sm" data-icon="play" data-tooltip="Thử dịch đoạn này" aria-label="Thử dịch đoạn này"></button>
                   </div>
                   <div class="settings-field">
                     <label for="styleTestInput">Đoạn văn bản mẫu</label>
@@ -819,7 +805,7 @@
               </div>
               <div class="advanced-prompt-header-actions">
                 <span id="systemPromptStateBadge" class="style-badge">Đang dùng mặc định</span>
-                <button id="resetSystemPromptBtn" type="button" class="btn btn-secondary btn-sm">↺ Khôi phục mặc định</button>
+                <button id="resetSystemPromptBtn" type="button" class="btn btn-secondary btn-sm" data-icon="rotateCcw" data-tooltip="Khôi phục mặc định" aria-label="Khôi phục mặc định"></button>
               </div>
             </div>
 
@@ -836,7 +822,7 @@
             <div id="systemPromptWarnings" class="prompt-warnings-box" role="alert" hidden></div>
 
             <div class="advanced-prompt-preview-row">
-              <button id="previewAdvancedPromptBtn" type="button" class="btn btn-secondary btn-sm">👁 Xem trước Compiled Prompt</button>
+              <button id="previewAdvancedPromptBtn" type="button" class="btn btn-secondary btn-sm" data-icon="eye" data-tooltip="Xem trước Compiled Prompt" aria-label="Xem trước Compiled Prompt"></button>
               <span id="advancedCompiledPromptHash" class="muted-text"></span>
             </div>
             <pre id="advancedCompiledPromptOutput" class="compiled-prompt-pre" hidden></pre>
@@ -847,8 +833,8 @@
       <footer class="settings-modal-footer">
         <span id="settingsSaveStatus" class="settings-save-status" role="status" aria-live="polite"></span>
         <div class="settings-modal-footer-actions">
-          <button id="cancelSettingsBtn" type="button" class="btn btn-secondary">Đóng</button>
-          <button id="saveSettingsBtn" type="button" class="btn btn-primary">Lưu cài đặt</button>
+          <button id="cancelSettingsBtn" type="button" class="btn btn-secondary" data-icon="close" data-tooltip="Đóng" aria-label="Đóng"></button>
+          <button id="saveSettingsBtn" type="button" class="btn btn-primary" data-icon="save" data-tooltip="Lưu cài đặt" aria-label="Lưu cài đặt"></button>
         </div>
       </footer>
     </section>
@@ -857,14 +843,14 @@
   <!-- Floating Global Job Status Bar (Bottom-Right) -->
   <aside id="floatingJobBar" class="floating-job-bar" role="status" aria-live="polite" hidden>
     <div class="floating-job-top">
-      <button id="floatingJobJumpBtn" type="button" class="floating-job-jump" title="Mở cuốn sách đang chạy">
+      <button id="floatingJobJumpBtn" type="button" class="floating-job-jump" data-tooltip="Mở cuốn sách đang chạy" aria-label="Mở cuốn sách đang chạy">
         <span class="floating-job-dot" aria-hidden="true"></span>
         <span id="floatingJobTitle" class="floating-job-title">Đang xử lý…</span>
       </button>
       <div class="floating-job-top-actions">
         <span id="floatingJobMoreBadge" class="floating-job-more" hidden></span>
         <span id="floatingJobCounter" class="floating-job-counter"></span>
-        <button id="floatingJobStopBtn" type="button" class="btn btn-danger btn-sm floating-job-stop" title="Dừng tiến trình đang chạy">⏹ Dừng</button>
+        <button id="floatingJobStopBtn" type="button" class="btn btn-danger btn-sm floating-job-stop" data-icon="stop" data-tooltip="Dừng tiến trình đang chạy" aria-label="Dừng tiến trình đang chạy"></button>
       </div>
     </div>
     <div id="floatingJobMessage" class="floating-job-message"></div>
@@ -873,6 +859,7 @@
     </div>
   </aside>
 
+  <div id="appTooltip" class="app-tooltip" role="tooltip" hidden></div>
   <script src="/app.js?v=1.0.19"></script>
 </body>
 </html>
