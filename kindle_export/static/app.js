@@ -2108,7 +2108,7 @@ function renderEditionsMatrix(b, isRunning) {
         ${advancedOpen ? "✕ Đóng dịch nâng cao" : "⚙ Dịch nâng cao"}
       </button>`;
     const resumeMenuItem = incompleteRun && !isRunning
-      ? `<button type="button" class="edition-menu-item ed-resume-translation-btn" role="menuitem" data-translation-id="${escapeHtml(incompleteRun.translation_id)}">▶ Tiếp tục lượt dịch</button>`
+      ? `<button type="button" class="edition-menu-item ed-resume-translation-btn" role="menuitem" data-translation-id="${escapeHtml(incompleteRun.translation_id)}" data-lang="${code}">▶ Tiếp tục lượt dịch</button>`
       : "";
     const rerunMenuItem = info.ready || info.partial
       ? `<button type="button" class="edition-menu-item is-danger ed-build-btn" role="menuitem" data-mode="translated" data-lang="${code}" data-force="1" ${!canUseSelectedSource || isRunning || !aiReady ? "disabled" : ""}>↻ Dịch lại từ đầu</button>`
@@ -2177,7 +2177,7 @@ function renderEditionsMatrix(b, isRunning) {
         </button>`;
       if (incompleteRun && !isRunning) {
         actionsHtml = `
-          <button type="button" class="btn btn-primary btn-sm edition-icon-btn ed-resume-translation-btn" data-icon-btn data-translation-id="${escapeHtml(incompleteRun.translation_id)}" aria-label="Tiếp tục lượt dịch" data-tooltip="Tiếp tục lượt dịch">${EDITION_ICONS.play}</button>
+          <button type="button" class="btn btn-primary btn-sm edition-icon-btn ed-resume-translation-btn" data-icon-btn data-translation-id="${escapeHtml(incompleteRun.translation_id)}" data-lang="${code}" aria-label="Tiếp tục lượt dịch" data-tooltip="Tiếp tục lượt dịch">${EDITION_ICONS.play}</button>
           ${advancedBtn}
         `;
         menuSections.push(`<button type="button" class="edition-menu-item ed-build-btn" role="menuitem" data-mode="translated" data-lang="${code}" data-force="0" ${disabledAttr}>✨ Dịch mới ${meta.label}</button>`);
@@ -2387,10 +2387,29 @@ function renderEditionsMatrix(b, isRunning) {
   }
   document.querySelectorAll(".ed-resume-translation-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const provider = $("detailProviderSelect")?.value || null;
+      if (provider && !isProviderReady(provider)) {
+        updateMissingAiBanner();
+        alert("Vui lòng đăng nhập Gemini / ChatGPT hoặc nhập API Key trước.");
+        return;
+      }
+      const targetLang = btn.dataset.lang || "";
+      const translateModel = (
+        translationPanelState?.bookId === b.book_id
+        && translationPanelState.targetLang === targetLang
+        && translationPanelState.model
+      ) ? translationPanelState.model : null;
       try {
         await api(
           `/api/books/${encodeURIComponent(b.book_id)}/translations/${encodeURIComponent(btn.dataset.translationId)}/resume`,
-          { method: "POST" }
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              provider,
+              translate_model: translateModel,
+            }),
+          }
         );
         await refreshCurrentBook();
       } catch (err) {

@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -235,6 +235,11 @@ class TranslationRequest(BaseModel):
     force_translate: bool = False
     translation_id: str | None = None
     source_version_id: str | None = None
+
+
+class ResumeTranslationRequest(BaseModel):
+    provider: ProviderType | None = None
+    translate_model: str | None = None
 
 
 class AmazonDomainRequest(BaseModel):
@@ -1175,7 +1180,11 @@ def api_edit_translation(
 
 
 @app.post("/api/books/{book_id}/translations/{translation_id}/resume")
-def api_resume_translation(book_id: str, translation_id: str) -> dict[str, Any]:
+def api_resume_translation(
+    book_id: str,
+    translation_id: str,
+    override: ResumeTranslationRequest | None = Body(default=None),
+) -> dict[str, Any]:
     ws = _resolve_book(book_id)
     entry = next(
         (
@@ -1195,14 +1204,19 @@ def api_resume_translation(book_id: str, translation_id: str) -> dict[str, Any]:
     resolved_saved = entry.get("resolved_translation_style") or saved_request.resolved_translation_style
     if resolved_saved and get_style_by_id(str(resolved_saved), current_settings) is None:
         resolved_saved = "natural"
-    req = saved_request.model_copy(
-        update={
-            "translation_id": translation_id,
-            "force_translate": False,
-            "translation_style": safe_style,
-            "resolved_translation_style": resolved_saved,
-        }
-    )
+    updates: dict[str, Any] = {
+        "translation_id": translation_id,
+        "force_translate": False,
+        "translation_style": safe_style,
+        "resolved_translation_style": resolved_saved,
+    }
+    if override is not None:
+        if override.provider and override.provider != saved_request.provider:
+            updates["provider"] = override.provider
+            updates["translate_model"] = override.translate_model or None
+        elif override.translate_model:
+            updates["translate_model"] = override.translate_model
+    req = saved_request.model_copy(update=updates)
     return _start_translation_job(ws, req)
 
 

@@ -610,6 +610,114 @@ def _batch_cache_key(
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _shared_batch_cache_key(
+    batch: list[DocumentBlock],
+    target_lang: str,
+    glossary_sig: str = "",
+    translation_style: str = "natural",
+    prompt_hash: str = "",
+) -> str:
+    """Provider- and model-agnostic batch key for resuming interrupted runs."""
+    raw = json.dumps(
+        {
+            "target": target_lang,
+            "style": translation_style,
+            "prompt_hash": prompt_hash,
+            "glossary": glossary_sig,
+            "items": [(b.id, b.text, b.table_rows) for b in batch],
+        },
+        ensure_ascii=False,
+    )
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _load_completed_run_tokens(cache_dir: Path) -> list[str]:
+    marker = cache_dir / ".completed.json"
+    if not marker.is_file():
+        return []
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return [str(tok) for tok in data.get("completed_run_tokens", []) if tok]
+    except Exception:
+        return []
+    return []
+
+
+def _mark_run_completed(cache_dir: Path, tokens: set[str]) -> None:
+    clean_tokens = [tok for tok in tokens if tok]
+    if not clean_tokens:
+        return
+    existing = _load_completed_run_tokens(cache_dir)
+    merged = existing + [tok for tok in clean_tokens if tok not in existing]
+    atomic_write_json(
+        cache_dir / ".completed.json",
+        {"completed_run_tokens": merged[-200:]},
+    )
+
+
+def _read_valid_cached_batch(path: Path) -> dict[str, Any] | None:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("items"), list):
+            return loaded
+    except Exception:
+        return None
+    return None
+
+
+def _load_partial_shared_cache(
+    workspace: BookWorkspace,
+    cache_dir: Path,
+    target_code: str,
+    translation_id: str | None,
+) -> dict[str, tuple[list[dict[str, Any]], str]]:
+    """Load reusable cross-provider batches for this interrupted run or incomplete cache."""
+    shared_map: dict[str, tuple[list[dict[str, Any]], str]] = {}
+
+    if translation_id:
+        run_batches_dir = workspace.translation_run_batches_dir(translation_id)
+        if run_batches_dir.is_dir():
+            for bf in sorted(run_batches_dir.glob("batch_*.json")):
+                loaded = _read_valid_cached_batch(bf)
+                if not loaded:
+                    continue
+                shared_key = str(loaded.get("shared_key") or bf.stem.removeprefix("batch_"))
+                if shared_key:
+                    shared_map[shared_key] = (
+                        loaded["items"],
+                        str(loaded.get("run_token") or ""),
+                    )
+
+    completed_tokens = set(_load_completed_run_tokens(cache_dir))
+    doc_path = workspace.translated_doc_path(target_code)
+    doc_mtime = doc_path.stat().st_mtime if doc_path.exists() else 0.0
+
+    candidates: list[tuple[float, Path]] = []
+    for bf in cache_dir.glob("batch_*.json"):
+        try:
+            candidates.append((bf.stat().st_mtime, bf))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    for bf_mtime, bf in candidates:
+        loaded = _read_valid_cached_batch(bf)
+        if not loaded:
+            continue
+        file_token = str(loaded.get("run_token") or "")
+        if file_token:
+            if file_token in completed_tokens:
+                continue
+        elif doc_mtime > 0.0 and bf_mtime <= doc_mtime:
+            continue
+        shared_key = str(loaded.get("shared_key") or "")
+        if shared_key and shared_key not in shared_map:
+            shared_map[shared_key] = (loaded["items"], file_token)
+
+    return shared_map
+
+
 def _resolve_translation_model(
     settings: AppSettings, provider_name: str, model_override: str | None = None
 ) -> str:
@@ -867,6 +975,24 @@ def run_translation_pipeline(
         source_fingerprint = document_fingerprint(merged.blocks)
         cache_dir = cache_dir / "sources" / source_fingerprint[:16]
         cache_dir.mkdir(parents=True, exist_ok=True)
+    run_token = translation_id or f"anon_{uuid.uuid4().hex[:12]}"
+    run_batches_dir = (
+        workspace.translation_run_batches_dir(translation_id) if translation_id else None
+    )
+    run_title_path = (
+        workspace.translation_run_title_path(translation_id) if translation_id else None
+    )
+    if force and run_batches_dir and run_batches_dir.is_dir():
+        for stale_batch in run_batches_dir.glob("batch_*.json"):
+            try:
+                stale_batch.unlink()
+            except OSError:
+                pass
+    if force and run_title_path and run_title_path.is_file():
+        try:
+            run_title_path.unlink()
+        except OSError:
+            pass
     glossary_path = cache_dir / "glossary.json"
     glossary: list[dict[str, str]] = []
     if not force and glossary_path.exists():
@@ -919,6 +1045,19 @@ def run_translation_pipeline(
                 translated_title = existing_translation.translated_title.strip()
         except Exception:
             pass
+    if not translated_title and not force and run_title_path and run_title_path.is_file():
+        try:
+            saved_title = json.loads(run_title_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(saved_title, dict)
+                and str(saved_title.get("source_book_title") or "").strip() == meta.title.strip()
+                and str(saved_title.get("target_language") or "").lower() == target_code
+                and str(saved_title.get("prompt_hash") or "") == prompt_hash
+                and str(saved_title.get("glossary_sig") or "") == glossary_sig
+            ):
+                translated_title = str(saved_title.get("translated_title") or "").strip()
+        except Exception:
+            pass
     if not translated_title and meta.title.strip():
         if progress_cb:
             progress_cb(
@@ -938,6 +1077,18 @@ def run_translation_pipeline(
                 settings=settings,
                 book_notes=book_notes,
             )
+            if run_title_path and translated_title:
+                run_title_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(
+                    run_title_path,
+                    {
+                        "source_book_title": meta.title.strip(),
+                        "target_language": target_code,
+                        "prompt_hash": prompt_hash,
+                        "glossary_sig": glossary_sig,
+                        "translated_title": translated_title,
+                    },
+                )
         except Exception as exc:
             if progress_cb:
                 progress_cb(
@@ -978,8 +1129,15 @@ def run_translation_pipeline(
             else workspace.translated_doc_path(target_code)
         )
         atomic_write_json(output_path, out_doc.model_dump())
+        _mark_run_completed(cache_dir, {run_token})
         return out_doc
 
+    partial_shared_cache = (
+        {}
+        if force
+        else _load_partial_shared_cache(workspace, cache_dir, target_code, translation_id)
+    )
+    consumed_run_tokens: set[str] = {run_token}
     progress_lock = threading.Lock()
     done_batches = 0
     total_in_tokens = 0
@@ -1015,16 +1173,41 @@ def run_translation_pipeline(
                 translation_style=resolved_style,
                 prompt_hash=prompt_hash,
             )
+            shared_ckey = _shared_batch_cache_key(
+                batch,
+                target_code,
+                glossary_sig,
+                translation_style=resolved_style,
+                prompt_hash=prompt_hash,
+            )
             cfile: Path = cache_dir / f"batch_{ckey}.json"
             cached_items: list[dict[str, Any]] | None = None
 
             if not force and cfile.exists():
-                try:
-                    loaded = json.loads(cfile.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict) and len(loaded.get("items", [])) == len(batch):
-                        cached_items = loaded["items"]
-                except Exception:
-                    cached_items = None
+                loaded = _read_valid_cached_batch(cfile)
+                if loaded and len(loaded["items"]) == len(batch):
+                    cached_items = loaded["items"]
+                    if loaded.get("run_token"):
+                        with progress_lock:
+                            consumed_run_tokens.add(str(loaded["run_token"]))
+            if not force and cached_items is None and shared_ckey in partial_shared_cache:
+                shared_items, source_token = partial_shared_cache[shared_ckey]
+                if len(shared_items) == len(batch):
+                    cached_items = shared_items
+                    if source_token:
+                        with progress_lock:
+                            consumed_run_tokens.add(source_token)
+                    if run_batches_dir is not None:
+                        run_batches_dir.mkdir(parents=True, exist_ok=True)
+                        atomic_write_json(
+                            run_batches_dir / f"batch_{shared_ckey}.json",
+                            {
+                                "items": cached_items,
+                                "shared_key": shared_ckey,
+                                "translation_id": translation_id or "",
+                                "run_token": run_token,
+                            },
+                        )
 
             in_tok = 0
             out_tok = 0
@@ -1057,7 +1240,21 @@ def run_translation_pipeline(
                             f"Model làm thiếu ID đoạn khi dịch: {', '.join(missing_ids)}"
                         )
                 ordered_items = [by_id[b.id] for b in batch]
-                atomic_write_json(cfile, {"items": ordered_items})
+                batch_payload = {
+                    "items": ordered_items,
+                    "provider": provider_name,
+                    "model": model_name,
+                    "shared_key": shared_ckey,
+                    "translation_id": translation_id or "",
+                    "run_token": run_token,
+                }
+                atomic_write_json(cfile, batch_payload)
+                if run_batches_dir is not None:
+                    run_batches_dir.mkdir(parents=True, exist_ok=True)
+                    atomic_write_json(
+                        run_batches_dir / f"batch_{shared_ckey}.json",
+                        batch_payload,
+                    )
                 cached_items = ordered_items
 
             with progress_lock:
@@ -1172,4 +1369,5 @@ def run_translation_pipeline(
         else workspace.translated_doc_path(target_code)
     )
     atomic_write_json(output_path, out_doc.model_dump())
+    _mark_run_completed(cache_dir, consumed_run_tokens)
     return out_doc
