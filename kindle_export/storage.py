@@ -327,6 +327,14 @@ class BookWorkspace:
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", translation_id) or "translation"
         return self.cache_dir / "translation_runs" / safe_id / "translated.json"
 
+    def translation_run_batches_dir(self, translation_id: str) -> Path:
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", translation_id) or "translation"
+        return self.cache_dir / "translation_runs" / safe_id / "batches"
+
+    def translation_run_title_path(self, translation_id: str) -> Path:
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", translation_id) or "translation"
+        return self.cache_dir / "translation_runs" / safe_id / "title.json"
+
     def translation_version_document_path(self, target_lang: str, translation_id: str) -> Path:
         safe_lang = re.sub(r"[^a-zA-Z0-9_-]", "", target_lang.lower()) or "vi"
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", translation_id) or "translation"
@@ -870,17 +878,45 @@ class BookWorkspace:
             cache_dirs.extend(path for path in source_cache_dir.iterdir() if path.is_dir())
         partial_candidates: list[tuple[float, Path, int]] = []
         for cache_dir in cache_dirs:
-            newer_batches = []
+            completed_tokens: set[str] = set()
+            completed_marker = cache_dir / ".completed.json"
+            if completed_marker.is_file():
+                try:
+                    marker_data = json.loads(completed_marker.read_text(encoding="utf-8"))
+                    if isinstance(marker_data, dict):
+                        completed_tokens = {
+                            str(tok)
+                            for tok in marker_data.get("completed_run_tokens", [])
+                            if tok
+                        }
+                except Exception:
+                    completed_tokens = set()
+            seen_keys: set[str] = set()
+            latest_mtime = 0.0
             for bf in cache_dir.glob("batch_*.json"):
                 try:
-                    if bf.stat().st_mtime > doc_mtime:
-                        newer_batches.append(bf)
+                    bf_mtime = bf.stat().st_mtime
                 except OSError:
                     continue
-            if newer_batches:
-                partial_candidates.append(
-                    (max(path.stat().st_mtime for path in newer_batches), cache_dir, len(newer_batches))
-                )
+                if bf_mtime <= doc_mtime:
+                    continue
+                dedupe_key = bf.stem
+                try:
+                    payload = json.loads(bf.read_text(encoding="utf-8"))
+                    if isinstance(payload, dict):
+                        run_token = str(payload.get("run_token") or "")
+                        if run_token and run_token in completed_tokens:
+                            continue
+                        shared_key = str(payload.get("shared_key") or "")
+                        if shared_key:
+                            dedupe_key = shared_key
+                except Exception:
+                    pass
+                seen_keys.add(dedupe_key)
+                if bf_mtime > latest_mtime:
+                    latest_mtime = bf_mtime
+            if seen_keys:
+                partial_candidates.append((latest_mtime, cache_dir, len(seen_keys)))
         if not partial_candidates:
             return None
         _, partial_dir, done = max(partial_candidates, key=lambda candidate: candidate[0])
