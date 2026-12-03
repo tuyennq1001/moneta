@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="dark light" />
   <title>Moneta</title>
-  <link rel="stylesheet" href="/styles.css?v=1.0.13-settings-ui" />
+  <link rel="stylesheet" href="/styles.css?v=1.0.16-lang-cleanup" />
 </head>
 <body>
   <div class="app-shell">
@@ -49,7 +49,20 @@
               <path d="M20.9 13A8.5 8.5 0 0 1 11 3.1 8.5 8.5 0 1 0 20.9 13Z"></path>
             </svg>
           </button>
-          <button id="openSettingsBtn" type="button" class="btn btn-secondary btn-sm" title="Cài đặt">⚙️</button>
+          <button id="openSettingsBtn" type="button" class="btn-icon settings-trigger-btn" title="Cài đặt" aria-label="Cài đặt">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="21" y1="4" x2="14" y2="4"></line>
+              <line x1="10" y1="4" x2="3" y2="4"></line>
+              <line x1="21" y1="12" x2="12" y2="12"></line>
+              <line x1="8" y1="12" x2="3" y2="12"></line>
+              <line x1="21" y1="20" x2="16" y2="20"></line>
+              <line x1="12" y1="20" x2="3" y2="20"></line>
+              <circle cx="12" cy="4" r="2"></circle>
+              <circle cx="10" cy="12" r="2"></circle>
+              <circle cx="14" cy="20" r="2"></circle>
+            </svg>
+            <span>Cài đặt</span>
+          </button>
         </div>
       </div>
     </aside>
@@ -148,10 +161,6 @@
                   <button type="button" class="lang-pill active" data-lang="vi">🇻🇳 Tiếng Việt</button>
                   <button type="button" class="lang-pill" data-lang="en">🇬🇧 Tiếng Anh</button>
                   <button type="button" class="lang-pill" data-lang="ja">🇯🇵 Tiếng Nhật</button>
-                  <button type="button" class="lang-pill" data-lang="zh">🇨🇳 Tiếng Trung</button>
-                  <button type="button" class="lang-pill" data-lang="ko">🇰🇷 Tiếng Hàn</button>
-                  <button type="button" class="lang-pill" data-lang="fr">🇫🇷 Tiếng Pháp</button>
-                  <button type="button" class="lang-pill" data-lang="de">🇩🇪 Tiếng Đức</button>
                 </div>
                 <p id="newLangHint" class="muted-text" style="margin-top:6px;">
                   Phụ thuộc ngôn ngữ gốc của sách (nếu trùng ngôn ngữ gốc, hệ thống sẽ giữ nguyên bản gốc).
@@ -179,6 +188,10 @@
                         <option value="technical">Khoa học / kỹ thuật</option>
                         <option value="guide">Giáo trình / hướng dẫn</option>
                       </select>
+                    </label>
+                    <label class="translation-notes-field">
+                      Ghi chú riêng cho cuốn này (tùy chọn)
+                      <textarea id="autoTranslationNotes" rows="2" placeholder="VD: Nhân vật chính xưng 'tôi' - 'cậu', giữ tên riêng theo âm Hán Việt..."></textarea>
                     </label>
                     <label class="translation-advanced-check">
                       <input id="autoTranslationPreview" type="checkbox" />
@@ -409,10 +422,6 @@
             <button type="button" class="rmode-btn" data-rmode="vi">🇻🇳 Tiếng Việt</button>
             <button type="button" class="rmode-btn" data-rmode="en">🇬🇧 Tiếng Anh</button>
             <button type="button" class="rmode-btn" data-rmode="ja">🇯🇵 Tiếng Nhật</button>
-            <button type="button" class="rmode-btn" data-rmode="zh">🇨🇳 Tiếng Trung</button>
-            <button type="button" class="rmode-btn" data-rmode="ko">🇰🇷 Tiếng Hàn</button>
-            <button type="button" class="rmode-btn" data-rmode="fr">🇫🇷 Tiếng Pháp</button>
-            <button type="button" class="rmode-btn" data-rmode="de">🇩🇪 Tiếng Đức</button>
           </div>
 
           <div class="reader-right">
@@ -526,12 +535,18 @@
     <section class="modal modal-wide settings-modal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle" aria-describedby="settingsModalDescription" tabindex="-1">
       <header class="settings-modal-header">
         <div>
-          <h3 id="settingsModalTitle">Tài khoản &amp; Công cụ AI</h3>
-          <p id="settingsModalDescription">Quản lý nhà cung cấp, tài khoản và cách Moneta xử lý bản dịch.</p>
+          <h3 id="settingsModalTitle">Cài đặt Moneta</h3>
+          <p id="settingsModalDescription">Quản lý công cụ AI, thư viện phong cách dịch và khung System Prompt nâng cao.</p>
+        </div>
+        <div id="settingsTabs" class="settings-tabs" role="tablist" aria-label="Nhóm cài đặt">
+          <button id="settingsTabGeneralBtn" class="settings-tab-btn" type="button" role="tab" aria-selected="true" aria-controls="settingsTabGeneral">AI &amp; Tài khoản</button>
+          <button id="settingsTabStylesBtn" class="settings-tab-btn" type="button" role="tab" aria-selected="false" aria-controls="settingsTabStyles">Phong cách dịch</button>
+          <button id="settingsTabAdvancedBtn" class="settings-tab-btn" type="button" role="tab" aria-selected="false" aria-controls="settingsTabAdvanced">Nâng cao · System Prompt</button>
         </div>
       </header>
 
       <div class="settings-modal-body">
+        <div id="settingsTabGeneral" class="settings-tab-panel" role="tabpanel" aria-labelledby="settingsTabGeneralBtn">
         <section class="settings-section" aria-labelledby="settingsGeneralTitle">
           <div class="settings-section-heading">
             <h4 id="settingsGeneralTitle">Thiết lập chung</h4>
@@ -645,6 +660,124 @@
             </div>
           </details>
         </section>
+        </div>
+
+        <div id="settingsTabStyles" class="settings-tab-panel" role="tabpanel" aria-labelledby="settingsTabStylesBtn" hidden>
+          <section class="settings-section settings-styles-top">
+            <div class="styles-toolbar">
+              <div class="settings-field">
+                <label for="setDefaultTranslationStyle">Phong cách mặc định toàn cục</label>
+                <select id="setDefaultTranslationStyle"></select>
+              </div>
+              <button id="addCustomStyleBtn" type="button" class="btn btn-primary btn-sm">+ Tạo phong cách mới</button>
+            </div>
+            <p class="muted-text" style="margin:8px 0 0;font-size:12px;">
+              Các mẫu mặc định ở chế độ chỉ đọc để tránh ghi đè khi cập nhật. Bấm <strong>Nhân bản để sửa</strong> nếu muốn tùy biến từ mẫu có sẵn.
+            </p>
+          </section>
+
+          <section class="settings-section styles-manager-grid">
+            <div id="stylesList" class="styles-list" role="listbox" aria-label="Danh sách phong cách dịch"></div>
+
+            <div id="styleEditorPane" class="style-editor-pane">
+              <div class="style-editor-head">
+                <span id="styleEditorBadge" class="style-badge">Mặc định</span>
+                <div class="style-editor-actions">
+                  <button id="duplicateStyleBtn" type="button" class="btn btn-secondary btn-sm">Nhân bản để sửa</button>
+                  <button id="setAsDefaultStyleBtn" type="button" class="btn btn-secondary btn-sm">Đặt làm mặc định</button>
+                  <button id="deleteStyleBtn" type="button" class="btn btn-danger-outline btn-sm" hidden>Xóa</button>
+                </div>
+              </div>
+
+              <div class="settings-field">
+                <label for="styleEditName">Tên phong cách</label>
+                <input id="styleEditName" type="text" placeholder="VD: Light Novel hài hước" />
+              </div>
+              <div class="settings-field">
+                <label for="styleEditDesc">Mô tả ngắn</label>
+                <input id="styleEditDesc" type="text" placeholder="Mô tả ngắn gọn thể loại hoặc mục đích dùng" />
+              </div>
+              <div class="settings-field">
+                <label for="styleEditPrompt">Hướng dẫn phong cách (Style Prompt)</label>
+                <textarea id="styleEditPrompt" rows="4" placeholder="Mô tả giọng văn, cách xưng hô, nhịp câu, quy tắc giữ thuật ngữ hoặc tên riêng..."></textarea>
+              </div>
+              <div class="settings-field">
+                <label for="styleEditExamples">Ví dụ dịch mẫu <span>(tùy chọn · few-shot)</span></label>
+                <textarea id="styleEditExamples" rows="3" placeholder="VD:&#10;Nguyên văn: 「先輩、それ本当ですか？」&#10;Dịch: «Tiền bối, chuyện đó thật không vậy?»"></textarea>
+              </div>
+
+              <details id="compiledPromptDetails" class="style-subpanel">
+                <summary class="advanced-summary">Xem trước Compiled Prompt</summary>
+                <div class="style-subpanel-body">
+                  <div class="compiled-prompt-bar">
+                    <span id="compiledPromptHash" class="muted-text"></span>
+                    <button id="refreshCompiledPromptBtn" type="button" class="btn btn-secondary btn-sm">↻ Cập nhật xem trước</button>
+                  </div>
+                  <div id="compiledPromptWarnings" class="prompt-warnings-box" role="alert" hidden></div>
+                  <pre id="compiledPromptOutput" class="compiled-prompt-pre"></pre>
+                </div>
+              </details>
+
+              <details id="styleQuickTestDetails" class="style-subpanel">
+                <summary class="advanced-summary">Thử dịch nhanh trên đoạn mẫu</summary>
+                <div class="style-subpanel-body">
+                  <div class="style-test-controls">
+                    <div class="settings-field">
+                      <label for="styleTestTargetLang">Ngôn ngữ đích</label>
+                      <select id="styleTestTargetLang">
+                        <option value="vi">🇻🇳 Tiếng Việt</option>
+                        <option value="en">🇬🇧 Tiếng Anh</option>
+                        <option value="ja">🇯🇵 Tiếng Nhật</option>
+                      </select>
+                    </div>
+                    <button id="runStyleQuickTestBtn" type="button" class="btn btn-primary btn-sm">▶ Thử dịch đoạn này</button>
+                  </div>
+                  <div class="settings-field">
+                    <label for="styleTestInput">Đoạn văn bản mẫu</label>
+                    <textarea id="styleTestInput" rows="3" placeholder="Dán 1–3 câu tiếng Nhật/Anh để kiểm tra giọng văn và định dạng JSON trước khi dịch cả cuốn sách..."></textarea>
+                  </div>
+                  <p id="styleTestStatus" class="muted-text" role="status" aria-live="polite" hidden></p>
+                  <div id="styleTestResult" class="style-test-result" hidden></div>
+                </div>
+              </details>
+            </div>
+          </section>
+        </div>
+
+        <div id="settingsTabAdvanced" class="settings-tab-panel" role="tabpanel" aria-labelledby="settingsTabAdvancedBtn" hidden>
+          <section class="settings-section">
+            <div class="advanced-prompt-header">
+              <div>
+                <h4 style="margin:0;">Global System Prompt Template</h4>
+                <p class="muted-text" style="margin:4px 0 0;font-size:12.5px;">
+                  Khung prompt dùng chung cho mọi lần dịch. Chỉ chỉnh sửa khi bạn muốn thay đổi chỉ thị cốt lõi gửi tới AI.
+                </p>
+              </div>
+              <div class="advanced-prompt-header-actions">
+                <span id="systemPromptStateBadge" class="style-badge">Đang dùng mặc định</span>
+                <button id="resetSystemPromptBtn" type="button" class="btn btn-secondary btn-sm">↺ Khôi phục mặc định</button>
+              </div>
+            </div>
+
+            <div class="settings-field" style="margin-top:12px;">
+              <label>Biến hỗ trợ (bấm để chèn vào vị trí con trỏ)</label>
+              <div id="systemPromptVarList" class="prompt-var-chips"></div>
+            </div>
+
+            <div class="settings-field" style="margin-top:12px;">
+              <label for="setSystemPromptTemplate">Nội dung System Prompt Template</label>
+              <textarea id="setSystemPromptTemplate" class="prompt-template-textarea" rows="14" spellcheck="false"></textarea>
+            </div>
+
+            <div id="systemPromptWarnings" class="prompt-warnings-box" role="alert" hidden></div>
+
+            <div class="advanced-prompt-preview-row">
+              <button id="previewAdvancedPromptBtn" type="button" class="btn btn-secondary btn-sm">👁 Xem trước Compiled Prompt</button>
+              <span id="advancedCompiledPromptHash" class="muted-text"></span>
+            </div>
+            <pre id="advancedCompiledPromptOutput" class="compiled-prompt-pre" hidden></pre>
+          </section>
+        </div>
       </div>
 
       <footer class="settings-modal-footer">
@@ -654,6 +787,6 @@
     </section>
   </div>
 
-  <script src="/app.js?v=1.0.13-settings-ui"></script>
+  <script src="/app.js?v=1.0.16-lang-cleanup"></script>
 </body>
 </html>

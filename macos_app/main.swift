@@ -122,7 +122,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     @objc private func reloadWebView() {
-        webView?.reload()
+        webView?.reloadFromOrigin()
+    }
+
+    private func makeFreshRequest(url: URL) -> URLRequest {
+        URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
     }
 
     private func setupWindow() {
@@ -187,7 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                 DispatchQueue.main.async {
                     self.backendWasUnavailable = false
                     self.backendOutageStartedAt = nil
-                    self.webView.load(URLRequest(url: self.baseURL))
+                    self.webView.load(self.makeFreshRequest(url: self.baseURL))
                     self.startBackendMonitor()
                 }
                 return
@@ -211,7 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                         DispatchQueue.main.async {
                             self.backendWasUnavailable = false
                             self.backendOutageStartedAt = nil
-                            self.webView.load(URLRequest(url: self.baseURL))
+                            self.webView.load(self.makeFreshRequest(url: self.baseURL))
                             self.startBackendMonitor()
                         }
                         return
@@ -254,7 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
                     self.backendWasUnavailable = false
                     self.backendOutageStartedAt = nil
                     if shouldReload {
-                        self.webView.load(URLRequest(url: self.baseURL))
+                        self.webView.load(self.makeFreshRequest(url: self.baseURL))
                     }
                     return
                 }

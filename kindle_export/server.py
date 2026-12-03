@@ -15,7 +15,7 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from .ai_providers import AIError, build_ai_adapter, list_available_models, trigger_subscription_login
 from .autopilot_web import (
@@ -72,9 +72,17 @@ from .toc_utils import group_blocks_into_chapters, load_book_toc_context
 from .translator import (
     LANGUAGE_NAMES,
     audit_and_repair_japanese_residuals,
+    run_style_quick_test,
     run_translation_pipeline,
     run_translation_preview,
     translate_book_title,
+)
+from .translation_styles import (
+    TranslationStyleDefinition,
+    compile_translation_prompt,
+    get_style_by_id,
+    resolve_effective_style,
+    validate_system_prompt_template,
 )
 
 VI_LANG_LABELS = {
@@ -164,6 +172,8 @@ class UpdateBookRequest(BaseModel):
     title: str | None = None
     author: str | None = None
     reading_direction: DirectionType | None = None
+    translation_style: str | None = None
+    translation_notes: str | None = None
 
 
 class EditTranslationRequest(BaseModel):
@@ -211,15 +221,13 @@ class ProcessExportRequest(BaseModel):
     force_translate: bool = False
 
 
-TranslationStyle = Literal["auto", "natural", "novel", "technical", "guide"]
-
-
 class TranslationRequest(BaseModel):
     target_lang: str = "vi"
     provider: ProviderType | None = None
     translate_model: str | None = None
-    translation_style: TranslationStyle = "auto"
+    translation_style: str = "auto"
     resolved_translation_style: str | None = None
+    translation_notes: str = ""
     force_translate: bool = False
     translation_id: str | None = None
     source_version_id: str | None = None
@@ -233,6 +241,32 @@ class ProviderLoginRequest(BaseModel):
     provider: Literal["gemini_sub", "chatgpt_sub"]
 
 
+class StylePromptPreviewRequest(BaseModel):
+    style_id: str = "natural"
+    style_name: str = ""
+    style_prompt: str = ""
+    examples: str = ""
+    system_prompt_template: str | None = None
+    book_notes: str = ""
+    source_lang: str = "ja"
+    target_lang: str = "vi"
+    sample_text: str = ""
+
+
+class StyleQuickTestRequest(BaseModel):
+    sample_text: str = ""
+    target_lang: str = "vi"
+    source_lang: str = "ja"
+    style_id: str = "natural"
+    style_name: str = ""
+    style_prompt: str = ""
+    examples: str = ""
+    system_prompt_template: str | None = None
+    book_notes: str = ""
+    provider: ProviderType | None = None
+    model: str | None = None
+
+
 class AutopilotRunRequest(BaseModel):
     kindle_input: str
     domain: str = "read.amazon.co.jp"
@@ -241,7 +275,8 @@ class AutopilotRunRequest(BaseModel):
     target_lang: str = "vi"
     provider: ProviderType | None = None
     translate_model: str | None = None
-    translation_style: TranslationStyle = "auto"
+    translation_style: str = "auto"
+    translation_notes: str = ""
     translation_preview_first: bool = False
     resolved_translation_style: str | None = None
     translation_id: str | None = None
@@ -266,8 +301,107 @@ def api_get_settings() -> dict[str, Any]:
 
 @app.put("/api/settings")
 def api_update_settings(payload: dict[str, Any]) -> dict[str, Any]:
-    updated = save_settings(payload)
+    try:
+        updated = save_settings(payload)
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return public_settings_dict(updated)
+
+
+def _draft_style_from_request(
+    settings: Any,
+    style_id: str,
+    style_name: str,
+    style_prompt: str,
+    examples: str,
+) -> TranslationStyleDefinition:
+    base = resolve_effective_style(style_id, settings)
+    return TranslationStyleDefinition(
+        id=(style_id or base.id).strip() or base.id,
+        name=(style_name or "").strip() or base.name,
+        description=base.description,
+        style_prompt=style_prompt if style_prompt != "" or style_name != "" else base.style_prompt,
+        examples=examples,
+        is_builtin=base.is_builtin,
+    )
+
+
+@app.post("/api/settings/styles/preview-prompt")
+def api_preview_style_prompt(req: StylePromptPreviewRequest) -> dict[str, Any]:
+    settings = load_settings()
+    style_def = _draft_style_from_request(
+        settings,
+        req.style_id,
+        req.style_name,
+        req.style_prompt,
+        req.examples,
+    )
+    template = (
+        req.system_prompt_template
+        if req.system_prompt_template is not None
+        else settings.system_prompt_template
+    )
+    sample_lines = [line.strip() for line in (req.sample_text or "").splitlines() if line.strip()][:4]
+    if not sample_lines:
+        sample_lines = ["<Nội dung đoạn sách>"]
+    payload_items = [
+        {"id": f"b{idx:05d}", "type": "paragraph", "text": line, "table_rows": []}
+        for idx, line in enumerate(sample_lines, start=1)
+    ]
+    source_label = LANGUAGE_NAMES.get(req.source_lang.lower().strip(), req.source_lang)
+    target_label = LANGUAGE_NAMES.get(req.target_lang.lower().strip(), req.target_lang)
+    compiled_prompt, prompt_hash = compile_translation_prompt(
+        payload_items=payload_items,
+        target_lang_label=target_label,
+        book_title="Tên sách mẫu",
+        style=style_def,
+        source_lang_label=source_label,
+        book_notes=req.book_notes,
+        system_prompt_template=template,
+    )
+    return {
+        "compiled_prompt": compiled_prompt,
+        "prompt_hash": prompt_hash,
+        "warnings": validate_system_prompt_template(template),
+    }
+
+
+@app.post("/api/settings/styles/test")
+def api_test_translation_style(req: StyleQuickTestRequest) -> dict[str, Any]:
+    sample = (req.sample_text or "").strip()
+    if not sample:
+        raise HTTPException(status_code=422, detail="Hãy nhập ít nhất 1 đoạn văn mẫu để thử dịch.")
+    if len(sample) > 4000:
+        raise HTTPException(status_code=422, detail="Đoạn văn mẫu thử dịch tối đa 4.000 ký tự.")
+    settings = load_settings()
+    style_def = _draft_style_from_request(
+        settings,
+        req.style_id,
+        req.style_name,
+        req.style_prompt,
+        req.examples,
+    )
+    template = (
+        req.system_prompt_template
+        if req.system_prompt_template is not None
+        else settings.system_prompt_template
+    )
+    try:
+        return run_style_quick_test(
+            settings=settings,
+            sample_text=sample,
+            target_lang=req.target_lang,
+            source_lang=req.source_lang,
+            style_def=style_def,
+            system_prompt_template=template,
+            book_notes=req.book_notes,
+            provider_override=req.provider,
+            model_override=req.model,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except AIError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.get("/api/providers/models")
@@ -391,6 +525,9 @@ def _publish_translation_version(
         "model": translated.model,
         "translation_style": translated.translation_style,
         "resolved_translation_style": translated.resolved_translation_style,
+        "translation_style_name": translated.translation_style_name,
+        "translation_notes": translated.translation_notes,
+        "prompt_hash": translated.prompt_hash,
         "quality_scan": translated.quality_scan,
         "source_version_id": translated.source_version_id,
         "source_version_label": source_version_label,
@@ -409,6 +546,19 @@ def _publish_translation_version(
     return file_name
 
 
+def _validate_requested_translation_style(
+    requested_style: str, settings: Any, *, fallback_if_missing: bool = False
+) -> str:
+    style_id = (requested_style or "auto").strip() or "auto"
+    if style_id == "auto":
+        return "auto"
+    if get_style_by_id(style_id, settings) is not None:
+        return style_id
+    if fallback_if_missing:
+        return "natural"
+    raise HTTPException(status_code=422, detail="Không tìm thấy phong cách dịch đã chọn.")
+
+
 def _start_translation_job(
     ws: BookWorkspace,
     req: TranslationRequest,
@@ -419,6 +569,12 @@ def _start_translation_job(
             status_code=409,
             detail="Cuốn sách này đang có một tiến trình chạy nền. Hãy đợi xong hoặc bấm Dừng trước.",
         )
+    current_settings = load_settings()
+    validated_style = _validate_requested_translation_style(
+        req.translation_style, current_settings
+    )
+    if validated_style != req.translation_style:
+        req = req.model_copy(update={"translation_style": validated_style})
     selected_source_info = None
     allow_confirmed_incomplete_epub = False
     if req.source_version_id:
@@ -478,6 +634,10 @@ def _start_translation_job(
             )
     translation_id = req.translation_id or uuid.uuid4().hex[:12]
     req = req.model_copy(update={"translation_id": translation_id})
+    meta_for_style = ws.load_metadata()
+    meta_for_style.translation_style = req.translation_style
+    meta_for_style.translation_notes = req.translation_notes
+    ws.save_metadata(meta_for_style)
     now = utc_now_iso()
     _save_translation_run(
         ws,
@@ -509,6 +669,7 @@ def _start_translation_job(
                     model_override=req.translate_model or None,
                     translation_style=req.translation_style,
                     source_document=source_document,
+                    book_notes=req.translation_notes,
                 )
                 _save_translation_run(
                     ws,
@@ -561,6 +722,7 @@ def _start_translation_job(
                 stop_event=rec.stop_event,
                 progress_cb=progress_cb,
                 source_document=source_document,
+                book_notes=req.translation_notes,
             )
             file_name = _publish_translation_version(ws, translated)
             _save_translation_run(
@@ -705,6 +867,8 @@ def api_translate_existing_book_title(book_id: str, target_lang: str) -> dict[st
                 model=model_name,
                 translation_style=(latest.resolved_translation_style or latest.translation_style),
                 glossary=latest.glossary,
+                settings=settings,
+                book_notes=latest.translation_notes,
             )
             if rec.stop_event.is_set():
                 raise RuntimeError("Đã dừng dịch tên sách theo yêu cầu.")
@@ -842,6 +1006,8 @@ def api_audit_repair_translation(book_id: str, target_lang: str) -> dict[str, An
             translation_style=current.resolved_translation_style or current.translation_style,
             glossary=current.glossary,
             preserve_markdown=current.source_format == "markdown",
+            settings=settings,
+            book_notes=current.translation_notes,
             stop_event=rec.stop_event,
             progress_cb=progress_cb,
         )
@@ -984,12 +1150,19 @@ def api_resume_translation(book_id: str, translation_id: str) -> dict[str, Any]:
     if not entry or not isinstance(entry.get("request"), dict):
         raise HTTPException(status_code=404, detail="Không tìm thấy lượt dịch để tiếp tục.")
     saved_request = TranslationRequest.model_validate(entry["request"])
+    current_settings = load_settings()
+    safe_style = _validate_requested_translation_style(
+        saved_request.translation_style, current_settings, fallback_if_missing=True
+    )
+    resolved_saved = entry.get("resolved_translation_style") or saved_request.resolved_translation_style
+    if resolved_saved and get_style_by_id(str(resolved_saved), current_settings) is None:
+        resolved_saved = "natural"
     req = saved_request.model_copy(
         update={
             "translation_id": translation_id,
             "force_translate": False,
-            "resolved_translation_style": entry.get("resolved_translation_style")
-            or saved_request.resolved_translation_style,
+            "translation_style": safe_style,
+            "resolved_translation_style": resolved_saved,
         }
     )
     return _start_translation_job(ws, req)
@@ -1005,6 +1178,12 @@ def api_update_book(book_id: str, req: UpdateBookRequest) -> dict[str, Any]:
         meta.author = req.author.strip()
     if req.reading_direction is not None:
         meta.reading_direction = req.reading_direction
+    if req.translation_style is not None:
+        meta.translation_style = _validate_requested_translation_style(
+            req.translation_style, load_settings()
+        )
+    if req.translation_notes is not None:
+        meta.translation_notes = req.translation_notes
     ws.save_metadata(meta)
     return ws.status_summary()
 
@@ -1848,6 +2027,12 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
         domain, asin = parse_kindle_target(req.kindle_input, req.domain)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if req.mode == "translated":
+        validated_style = _validate_requested_translation_style(
+            req.translation_style, load_settings()
+        )
+        if validated_style != req.translation_style:
+            req = req.model_copy(update={"translation_style": validated_style})
 
     book_id = f"asin-{asin.lower()}"
     default_dir: DirectionType = "left" if "amazon.co.jp" in domain.lower() else "right"
@@ -1867,6 +2052,9 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
     previous_domain = meta.domain
     meta.asin = asin
     meta.domain = domain
+    if req.mode == "translated":
+        meta.translation_style = req.translation_style
+        meta.translation_notes = req.translation_notes
     meta.last_autopilot_request = req.model_dump()
     ws.save_metadata(meta)
 
@@ -2032,6 +2220,7 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
                 translate_model=req.translate_model,
                 translation_style=req.translation_style,
                 resolved_translation_style=req.resolved_translation_style,
+                translation_notes=req.translation_notes,
                 translation_id=translation_id,
             )
             _save_translation_run(
@@ -2054,6 +2243,7 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
                         provider_override=req.provider,
                         model_override=req.translate_model or None,
                         translation_style=req.translation_style,
+                        book_notes=req.translation_notes,
                     )
                     _save_translation_run(
                         ws,
@@ -2088,6 +2278,7 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
                     translation_id=translation_id,
                     stop_event=rec.stop_event,
                     progress_cb=_tr_cb,
+                    book_notes=req.translation_notes,
                 )
                 progress_cb({"phase": "building", "message": "Đang đóng gói file .EPUB bản dịch..."})
                 file_name = _publish_translation_version(ws, translated)
@@ -2146,5 +2337,20 @@ def api_autopilot_run(req: AutopilotRunRequest) -> dict[str, Any]:
     }
 
 
+class NoCacheStaticFiles(StaticFiles):
+    """Serve static frontend assets without stale browser/WKWebView caching."""
+
+    async def get_response(self, path: str, scope: Any) -> Any:
+        response = await super().get_response(path, scope)
+        normalized = (path or "").strip().lower()
+        if (
+            normalized in ("", ".")
+            or normalized.endswith((".html", ".js", ".css"))
+        ):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
+
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
-app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
+app.mount("/", NoCacheStaticFiles(directory=str(STATIC_DIR), html=True), name="static")

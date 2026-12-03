@@ -76,17 +76,12 @@ LANG_NORMALIZE = {
     "japanese": "ja",
     "vietnamese": "vi",
     "english": "en",
-    "chinese": "zh",
-    "korean": "ko",
-    "french": "fr",
-    "german": "de",
 }
 
 DEFAULT_INTRO_TITLES = {
     "vi": "Mở đầu",
     "en": "Introduction",
     "ja": "はじめに",
-    "zh": "前言",
 }
 
 
