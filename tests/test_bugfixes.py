@@ -779,6 +779,20 @@ def test_translation_advanced_ui_spacing_and_focus_rings():
     assert "textarea:focus-visible" in css
 
 
+def test_resume_ocr_uses_provider_selected_in_ui():
+    from pathlib import Path
+
+    app_js = (
+        Path(__file__).resolve().parents[1] / "kindle_export" / "static" / "app.js"
+    ).read_text(encoding="utf-8")
+    start = app_js.index("async function resumeOcrFromSavedPages()")
+    block = app_js[start : app_js.index("/* ================= IN-APP READER", start)]
+    assert block.index('$("detailProviderSelect").value') < block.index(
+        "last_autopilot_request?.provider"
+    )
+    assert "isProviderReady(provider)" in block
+
+
 def test_modals_dismiss_on_backdrop_esc_header_and_fit_viewport():
     from pathlib import Path
 

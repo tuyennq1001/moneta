@@ -2478,8 +2478,15 @@ async function triggerCaptureAndBuildOriginal(book, resumeCapture = false) {
 
 async function resumeOcrFromSavedPages() {
   if (!currentBookId || !currentBookDetail) return;
-  const provider = currentBookDetail.last_autopilot_request?.provider ||
-    $("detailProviderSelect").value;
+  // Always honour the provider currently selected in the UI so users can switch
+  // (e.g. Gemini quota exhausted -> ChatGPT) and continue from cached pages.
+  const provider = $("detailProviderSelect").value ||
+    currentBookDetail.last_autopilot_request?.provider;
+  if (!isProviderReady(provider)) {
+    updateMissingAiBanner();
+    alert("Vui lòng đăng nhập Gemini / ChatGPT hoặc nhập API Key trước.");
+    return;
+  }
   try {
     await api(`/api/books/${encodeURIComponent(currentBookId)}/resume-ocr`, {
       method: "POST",
