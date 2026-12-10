@@ -91,6 +91,7 @@ const APP_ICONS = {
   camera: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>',
   upload: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>',
   download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+  markdown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M8 17v-5l2 2.5L12 12v5"/><path d="M15 15l1.5 2 1.5-2"/><path d="M16.5 12v5"/></svg>',
   arrowLeft: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>',
   openBook: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>',
   list: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>',
@@ -1811,6 +1812,7 @@ function renderEditionMoreMenu(label, itemsHtml) {
 
 const EDITION_ICONS = typeof APP_ICONS !== "undefined" ? {
   download: APP_ICONS.download,
+  markdown: APP_ICONS.markdown,
   preview: APP_ICONS.eye,
   rebuild: APP_ICONS.refresh,
   advanced: APP_ICONS.sliders,
@@ -1820,6 +1822,7 @@ const EDITION_ICONS = typeof APP_ICONS !== "undefined" ? {
   chevronUp: APP_ICONS.chevronUp,
 } : {
   download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+  markdown: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M8 17v-5l2 2.5L12 12v5"/><path d="M15 15l1.5 2 1.5-2"/><path d="M16.5 12v5"/></svg>',
   preview: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
   rebuild: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
   advanced: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>',
@@ -1834,6 +1837,17 @@ function formatEditionTimestamp(value) {
   const date = typeof value === "number" ? new Date(value * 1000) : new Date(value);
   if (Number.isNaN(date.getTime())) return "—";
   return EDITION_DATE_FORMATTER.format(date);
+}
+
+function buildMarkdownExportUrl(bookId, mode, translationId = "", sourceVersionId = "") {
+  let url = `/api/books/${encodeURIComponent(bookId)}/export-markdown?mode=${encodeURIComponent(mode || "original")}`;
+  if (translationId) {
+    url += `&translation_id=${encodeURIComponent(translationId)}`;
+  }
+  if (sourceVersionId) {
+    url += `&source_version_id=${encodeURIComponent(sourceVersionId)}`;
+  }
+  return url;
 }
 
 function renderEditionsMatrix(b, isRunning) {
@@ -1947,13 +1961,46 @@ function renderEditionsMatrix(b, isRunning) {
     const resumeOcrButton = `<button type="button" class="btn btn-primary btn-sm edition-icon-btn ed-resume-ocr-btn" data-icon-btn ${isRunning || !aiReady ? "disabled" : ""} aria-label="Tiếp tục OCR" data-tooltip="Tiếp tục OCR">${EDITION_ICONS.play}</button>`;
     origStateHtml = `<div class="edition-status-main"><span class="edition-badge partial">OCR ${Number(b.ocr_done_count || 0)}/${b.page_count} trang</span></div>`;
     if (origInfo.ready) {
-      origActionsHtml = resumeOcrButton;
-      origMenuItems = `<button type="button" class="edition-menu-item is-danger ed-build-btn" role="menuitem" data-mode="original" data-lang="vi" data-force="1" title="Đóng gói lại file EPUB Bản gốc từ dữ liệu OCR đã có. File EPUB cũ sẽ bị ghi đè." ${isRunning || !aiReady ? "disabled" : ""}>↻ Tạo lại</button>`;
+      origActionsHtml = `${resumeOcrButton}<button type="button" class="btn btn-secondary btn-sm edition-icon-btn ed-build-btn" data-icon-btn data-mode="original" data-lang="vi" data-force="1" aria-label="Tạo lại Bản gốc" data-tooltip="Đóng gói lại file EPUB Bản gốc từ dữ liệu OCR đã có" ${isRunning || !aiReady ? "disabled" : ""}>${EDITION_ICONS.rebuild}</button>`;
     } else if (isUnsafeCapture) {
       origActionsHtml = `${resumeOcrButton}<button type="button" class="btn btn-secondary btn-sm edition-icon-btn ed-preview-btn" data-icon-btn data-rmode="original" aria-label="Đọc thử" data-tooltip="Đọc thử">${EDITION_ICONS.preview}</button>`;
     } else {
       origActionsHtml = resumeOcrButton;
     }
+  }
+
+  const currentSource = usableSourceVersions.find((version) => version.is_current) ||
+    usableSourceVersions[0];
+  const origComplete = Boolean(
+    origInfo.ready ||
+    (b.is_merged && b.capture_state === "complete" && Number(b.ocr_done_count || 0) >= Number(b.page_count || 0))
+  );
+  const origCanExport = Boolean(origComplete || currentSource);
+  const origMdUrl = buildMarkdownExportUrl(
+    b.book_id,
+    "original",
+    "",
+    !origComplete && currentSource ? currentSource.source_version_id : ""
+  );
+  const legacyItems = legacyOriginals.map((entry) => {
+    const matchedSource = usableSourceVersions.find(
+      (version) => version.artifact_filename === entry.filename
+    );
+    const itemSourceId = matchedSource?.source_version_id || "";
+    const itemCanExportMd = Boolean(itemSourceId || origComplete);
+    const itemMdUrl = itemCanExportMd
+      ? buildMarkdownExportUrl(b.book_id, "original", "", itemSourceId)
+      : "";
+    return { entry, itemMdUrl };
+  });
+  const legacySubtableShowsMd = Boolean(
+    !origInfo.ready &&
+    origLegacyOpen &&
+    legacyItems.some((item) => Boolean(item.itemMdUrl))
+  );
+  const origSubtableShowsMd = Boolean(origInfo.ready && origSubtableOpen);
+  if (origCanExport && !origSubtableShowsMd && !legacySubtableShowsMd) {
+    origActionsHtml += `<a class="btn btn-secondary btn-sm edition-icon-btn ed-download-md-btn" data-icon-btn href="${escapeHtml(origMdUrl)}" download aria-label="Tải Markdown (.zip)" data-tooltip="Tải Markdown (.zip)">${EDITION_ICONS.markdown}</a>`;
   }
 
   if (origInfo.ready) {
@@ -1969,8 +2016,6 @@ function renderEditionsMatrix(b, isRunning) {
   }
   origActionsHtml += renderEditionMoreMenu("Bản gốc", origMenuItems);
 
-  const currentSource = usableSourceVersions.find((version) => version.is_current) ||
-    usableSourceVersions[0];
   const sourceSummary = currentSource
     ? `${usableSourceVersions.length} EPUB Bản gốc sẵn sàng dịch`
     : "Chưa có EPUB Bản gốc để dịch";
@@ -2012,6 +2057,7 @@ function renderEditionsMatrix(b, isRunning) {
                   <td class="edition-subtable-actions-col">
                     <div class="edition-subtable-actions">
                       <a class="btn btn-secondary btn-sm edition-icon-btn" data-icon-btn href="${origDlUrl}" download aria-label="Tải EPUB" data-tooltip="Tải EPUB">${EDITION_ICONS.download}</a>
+                      <a class="btn btn-secondary btn-sm edition-icon-btn ed-download-md-btn" data-icon-btn href="${escapeHtml(origMdUrl)}" download aria-label="Tải Markdown (.zip)" data-tooltip="Tải Markdown (.zip)">${EDITION_ICONS.markdown}</a>
                       <button type="button" class="btn btn-secondary btn-sm edition-icon-btn ed-preview-btn" data-icon-btn data-rmode="original" aria-label="Đọc thử" data-tooltip="Đọc thử">${EDITION_ICONS.preview}</button>
                     </div>
                   </td>
@@ -2032,12 +2078,18 @@ function renderEditionsMatrix(b, isRunning) {
               <button type="button" class="btn btn-secondary btn-sm edition-icon-btn" data-icon-btn data-history-toggle="original-legacy" aria-label="Đóng" data-tooltip="Đóng">${EDITION_ICONS.close}</button>
             </div>
             <div class="edition-history-list">
-              ${legacyOriginals.map((entry) => {
+              ${legacyItems.map(({ entry, itemMdUrl }) => {
                 const filename = encodeURIComponent(entry.filename);
+                const mdBtnHtml = itemMdUrl
+                  ? `<a class="btn btn-secondary btn-sm edition-icon-btn ed-download-md-btn" data-icon-btn href="${escapeHtml(itemMdUrl)}" download aria-label="Tải Markdown (.zip)" data-tooltip="Tải Markdown (.zip)">${EDITION_ICONS.markdown}</a>`
+                  : "";
                 return `
                   <div class="edition-history-item">
                     <span>${escapeHtml(entry.filename)}</span>
-                    <a class="btn btn-secondary btn-sm edition-icon-btn" data-icon-btn href="/api/books/${encodeURIComponent(b.book_id)}/exports/${filename}" download aria-label="Tải EPUB cũ" data-tooltip="Tải EPUB cũ">${EDITION_ICONS.download}</a>
+                    <div class="edition-subtable-actions">
+                      <a class="btn btn-secondary btn-sm edition-icon-btn" data-icon-btn href="/api/books/${encodeURIComponent(b.book_id)}/exports/${filename}" download aria-label="Tải EPUB cũ" data-tooltip="Tải EPUB cũ">${EDITION_ICONS.download}</a>
+                      ${mdBtnHtml}
+                    </div>
                   </div>
                 `;
               }).join("")}
@@ -2103,15 +2155,17 @@ function renderEditionsMatrix(b, isRunning) {
       ? latestRun
       : null;
 
-    const advancedMenuItem = `
-      <button type="button" class="edition-menu-item" role="menuitem" data-translation-advanced-btn="${code}" data-force="${advancedForce ? "1" : "0"}" ${translationPanelBusy || !canUseSelectedSource || isRunning ? "disabled" : ""}>
-        ${advancedOpen ? "✕ Đóng dịch nâng cao" : "⚙ Dịch nâng cao"}
+    const advLabel = advancedOpen ? "Đóng dịch nâng cao" : "Dịch nâng cao";
+    const advancedBtn = `
+      <button type="button" class="btn btn-secondary btn-sm edition-icon-btn ${advancedOpen ? "is-active" : ""}" data-icon-btn data-translation-advanced-btn="${code}" data-force="${advancedForce ? "1" : "0"}" aria-label="${advLabel}" data-tooltip="${advLabel}" ${translationPanelBusy || !canUseSelectedSource || isRunning ? "disabled" : ""}>
+        ${EDITION_ICONS.advanced}
       </button>`;
-    const resumeMenuItem = incompleteRun && !isRunning
-      ? `<button type="button" class="edition-menu-item ed-resume-translation-btn" role="menuitem" data-translation-id="${escapeHtml(incompleteRun.translation_id)}" data-lang="${code}">▶ Tiếp tục lượt dịch</button>`
+    const resumeBtnClass = info.ready || info.partial ? "btn-secondary" : "btn-primary";
+    const resumeIconBtn = incompleteRun && !isRunning
+      ? `<button type="button" class="btn ${resumeBtnClass} btn-sm edition-icon-btn ed-resume-translation-btn" data-icon-btn data-translation-id="${escapeHtml(incompleteRun.translation_id)}" data-lang="${code}" aria-label="Tiếp tục lượt dịch" data-tooltip="Tiếp tục lượt dịch">${EDITION_ICONS.play}</button>`
       : "";
-    const rerunMenuItem = info.ready || info.partial
-      ? `<button type="button" class="edition-menu-item is-danger ed-build-btn" role="menuitem" data-mode="translated" data-lang="${code}" data-force="1" ${!canUseSelectedSource || isRunning || !aiReady ? "disabled" : ""}>↻ Dịch lại từ đầu</button>`
+    const rerunIconBtn = info.ready || info.partial
+      ? `<button type="button" class="btn btn-secondary btn-sm edition-icon-btn ed-build-btn" data-icon-btn data-mode="translated" data-lang="${code}" data-force="1" aria-label="Dịch lại từ đầu" data-tooltip="Dịch lại từ đầu" ${!canUseSelectedSource || isRunning || !aiReady ? "disabled" : ""}>${EDITION_ICONS.rebuild}</button>`
       : "";
     const menuSections = [];
 
@@ -2119,6 +2173,17 @@ function renderEditionsMatrix(b, isRunning) {
     const hasHistory = historyEntries.length > 0;
     const historyKey = `${b.book_id}:translation-${code}`;
     const historyOpen = hasHistory && !collapsedEditionHistoryKeys.has(historyKey);
+    const hasCompletedTranslation = Boolean(
+      info.ready || (b.available_translations || []).includes(code)
+    );
+    const subtableHasLatestMd = Boolean(
+      hasHistory && historyOpen && historyEntries[0]?.can_preview !== false
+    );
+    const latestTrId = historyEntries[0]?.translation_id || "";
+    const latestMdUrl = buildMarkdownExportUrl(b.book_id, code, latestTrId);
+    const rowMdIconBtn = hasCompletedTranslation && !subtableHasLatestMd
+      ? `<a class="btn btn-secondary btn-sm edition-icon-btn ed-download-md-btn" data-icon-btn href="${escapeHtml(latestMdUrl)}" download aria-label="Tải Markdown (.zip)" data-tooltip="Tải Markdown (.zip)">${EDITION_ICONS.markdown}</a>`
+      : "";
 
     if (
       info.partial &&
@@ -2131,28 +2196,16 @@ function renderEditionsMatrix(b, isRunning) {
       const oldNote = info.ready ? `<span class="edition-state-detail">Có bản cũ</span>` : "";
       stateHtml = `<div class="edition-status-main"><span class="edition-badge partial">⏸ Dịch dở ${prog}</span>${oldNote}</div>`;
       const continueBtn = `<button type="button" class="btn btn-primary btn-sm edition-icon-btn ed-build-btn" data-icon-btn data-mode="translated" data-lang="${code}" data-force="0" aria-label="Tiếp tục dịch" data-tooltip="Tiếp tục dịch" ${!canUseSelectedSource || !aiReady ? "disabled" : ""}>${EDITION_ICONS.play}</button>`;
-      actionsHtml = hasHistory
-        ? continueBtn
-        : `${continueBtn}<button type="button" class="btn btn-secondary btn-sm edition-icon-btn ed-preview-btn" data-icon-btn data-rmode="${code}" aria-label="Đọc thử phần đã dịch xong" data-tooltip="Đọc thử phần đã dịch xong">${EDITION_ICONS.preview}</button>`;
-      const primaryGroup = [advancedMenuItem];
-      if (resumeMenuItem) primaryGroup.push(resumeMenuItem);
-      menuSections.push(primaryGroup.join(""));
-      if (rerunMenuItem) menuSections.push(rerunMenuItem);
+      const previewPartialBtn = hasHistory
+        ? ""
+        : `<button type="button" class="btn btn-secondary btn-sm edition-icon-btn ed-preview-btn" data-icon-btn data-rmode="${code}" aria-label="Đọc thử phần đã dịch xong" data-tooltip="Đọc thử phần đã dịch xong">${EDITION_ICONS.preview}</button>`;
+      actionsHtml = `${continueBtn}${previewPartialBtn}${advancedBtn}${rerunIconBtn}${rowMdIconBtn}`;
     } else if (info.ready && isUnsafeCapture && !translationSourceReady) {
       stateHtml = `<div class="edition-status-main"><span class="edition-badge partial">⚠️ Tạo trước xác minh</span></div>`;
-      const advLabel = advancedOpen ? "Đóng dịch nâng cao" : "Dịch nâng cao";
-      actionsHtml = `
-        <button type="button" class="btn btn-secondary btn-sm edition-icon-btn ${advancedOpen ? "is-active" : ""}" data-icon-btn data-translation-advanced-btn="${code}" data-force="1" aria-label="${advLabel}" data-tooltip="${advLabel}" ${translationPanelBusy || !canUseSelectedSource || isRunning ? "disabled" : ""}>${EDITION_ICONS.advanced}</button>
-      `;
-      if (rerunMenuItem) menuSections.push(rerunMenuItem);
+      actionsHtml = `${advancedBtn}${rerunIconBtn}${rowMdIconBtn}`;
     } else if (info.ready && (!isAutopilot || !isPartialCapture || translationSourceReady)) {
       stateHtml = `<div class="edition-status-main"><span class="edition-badge ready">✅ Đã xong</span><span class="edition-size">${info.size_kb} KB</span></div>`;
-      const advLabel = advancedOpen ? "Đóng dịch nâng cao" : "Dịch nâng cao";
-      actionsHtml = `
-        <button type="button" class="btn btn-secondary btn-sm edition-icon-btn ed-build-btn" data-icon-btn data-mode="translated" data-lang="${code}" data-force="1" aria-label="Dịch lại từ đầu" data-tooltip="Dịch lại từ đầu" ${!canUseSelectedSource || isRunning || !aiReady ? "disabled" : ""}>${EDITION_ICONS.rebuild}</button>
-        <button type="button" class="btn btn-secondary btn-sm edition-icon-btn ${advancedOpen ? "is-active" : ""}" data-icon-btn data-translation-advanced-btn="${code}" data-force="1" aria-label="${advLabel}" data-tooltip="${advLabel}" ${translationPanelBusy || !canUseSelectedSource || isRunning ? "disabled" : ""}>${EDITION_ICONS.advanced}</button>
-      `;
-      if (resumeMenuItem) menuSections.push(resumeMenuItem);
+      actionsHtml = `${rerunIconBtn}${advancedBtn}${resumeIconBtn}${rowMdIconBtn}`;
     } else {
       if (info.partial) {
         const progress = info.partial.total
@@ -2170,24 +2223,14 @@ function renderEditionsMatrix(b, isRunning) {
       }
       const btnClass = code === "vi" ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm";
       const disabledAttr = !canUseSelectedSource || isRunning || !aiReady ? "disabled" : "";
-      const advLabel = advancedOpen ? "Đóng dịch nâng cao" : "Dịch nâng cao";
-      const advancedBtn = `
-        <button type="button" class="btn btn-secondary btn-sm edition-icon-btn ${advancedOpen ? "is-active" : ""}" data-icon-btn data-translation-advanced-btn="${code}" data-force="${advancedForce ? "1" : "0"}" aria-label="${advLabel}" data-tooltip="${advLabel}" ${translationPanelBusy || !canUseSelectedSource || isRunning ? "disabled" : ""}>
-          ${EDITION_ICONS.advanced}
-        </button>`;
       if (incompleteRun && !isRunning) {
-        actionsHtml = `
-          <button type="button" class="btn btn-primary btn-sm edition-icon-btn ed-resume-translation-btn" data-icon-btn data-translation-id="${escapeHtml(incompleteRun.translation_id)}" data-lang="${code}" aria-label="Tiếp tục lượt dịch" data-tooltip="Tiếp tục lượt dịch">${EDITION_ICONS.play}</button>
-          ${advancedBtn}
-        `;
-        menuSections.push(`<button type="button" class="edition-menu-item ed-build-btn" role="menuitem" data-mode="translated" data-lang="${code}" data-force="0" ${disabledAttr}>✨ Dịch mới ${meta.label}</button>`);
-        if (rerunMenuItem) menuSections.push(rerunMenuItem);
+        const newTranslateBtn = `<button type="button" class="btn btn-secondary btn-sm edition-icon-btn ed-build-btn" data-icon-btn data-mode="translated" data-lang="${code}" data-force="0" aria-label="Dịch mới ${escapeHtml(meta.label)}" data-tooltip="Dịch mới ${escapeHtml(meta.label)}" ${disabledAttr}>${EDITION_ICONS.sparkles}</button>`;
+        actionsHtml = `${resumeIconBtn}${newTranslateBtn}${advancedBtn}${rerunIconBtn}${rowMdIconBtn}`;
       } else {
         actionsHtml = `
           <button type="button" class="${btnClass} edition-icon-btn ed-build-btn" data-icon-btn data-mode="translated" data-lang="${code}" data-force="0" aria-label="Dịch ${escapeHtml(meta.label)}" data-tooltip="Dịch ${escapeHtml(meta.label)}" ${disabledAttr}>${EDITION_ICONS.sparkles}</button>
-          ${advancedBtn}
+          ${advancedBtn}${rerunIconBtn}${rowMdIconBtn}
         `;
-        if (rerunMenuItem) menuSections.push(rerunMenuItem);
       }
     }
 
@@ -2242,6 +2285,10 @@ function renderEditionsMatrix(b, isRunning) {
                     const styleText = entry.style_name || (entry.style ? getStyleDisplayName(entry.style) : "") || "—";
                     const dateText = formatEditionTimestamp(entry.updated_at);
                     const downloadUrl = `/api/books/${encodeURIComponent(b.book_id)}/exports/${encodeURIComponent(entry.filename)}`;
+                    const mdDownloadUrl = buildMarkdownExportUrl(b.book_id, code, entry.translation_id || "");
+                    const mdBtnHtml = entry.can_preview !== false
+                      ? `<a class="btn btn-secondary btn-sm edition-icon-btn ed-download-md-btn" data-icon-btn href="${escapeHtml(mdDownloadUrl)}" download aria-label="Tải Markdown (.zip)" data-tooltip="Tải Markdown (.zip)">${EDITION_ICONS.markdown}</a>`
+                      : "";
                     const previewBtnHtml = entry.can_preview !== false
                       ? `<button type="button" class="btn btn-secondary btn-sm edition-icon-btn ed-preview-btn" data-icon-btn data-rmode="${code}" data-translation-id="${escapeHtml(entry.translation_id || "")}" aria-label="Đọc thử" data-tooltip="Đọc thử">${EDITION_ICONS.preview}</button>`
                       : "";
@@ -2254,6 +2301,7 @@ function renderEditionsMatrix(b, isRunning) {
                         <td class="edition-subtable-actions-col">
                           <div class="edition-subtable-actions">
                             <a class="btn btn-secondary btn-sm edition-icon-btn" data-icon-btn href="${downloadUrl}" download aria-label="Tải EPUB" data-tooltip="Tải EPUB">${EDITION_ICONS.download}</a>
+                            ${mdBtnHtml}
                             ${previewBtnHtml}
                           </div>
                         </td>
@@ -2671,7 +2719,7 @@ function renderReader() {
   auditBtn.style.display = canAuditJapaneseTranslation ? "inline-flex" : "none";
   auditBtn.disabled = canAuditJapaneseTranslation && isRunning;
 
-  // Download button if EPUB exists for this mode
+  // Download buttons if EPUB or completed Markdown exists for this mode
   const dlBtn = $("readerDownloadBtn");
   const edInfo = (previewData.editions || {})[previewData.active_mode];
   const dlFilename = previewData.active_translation_filename || (edInfo?.ready ? edInfo.filename : "");
@@ -2680,6 +2728,24 @@ function renderReader() {
     dlBtn.href = `/api/books/${encodeURIComponent(previewData.book_id)}/exports/${encodeURIComponent(dlFilename)}`;
   } else {
     dlBtn.style.display = "none";
+  }
+  const dlMdBtn = $("readerDownloadMdBtn");
+  if (dlMdBtn) {
+    const canExportMd = Boolean(
+      previewData.active_mode !== "images" &&
+      (previewData.can_export_markdown ?? !previewData.is_partial_preview)
+    );
+    if (canExportMd) {
+      dlMdBtn.style.display = "inline-flex";
+      dlMdBtn.href = buildMarkdownExportUrl(
+        previewData.book_id,
+        previewData.active_mode,
+        previewData.active_translation_id || ""
+      );
+    } else {
+      dlMdBtn.style.display = "none";
+      dlMdBtn.href = "#";
+    }
   }
 
   if (previewData.active_mode === "images") {
