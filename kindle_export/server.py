@@ -13,7 +13,7 @@ from typing import Any, Callable, Literal
 
 from fastapi import Body, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
@@ -46,6 +46,7 @@ from .config import (
 )
 from .epub_builder import build_epub_file, sanitize_bcp47
 from .jobs import JobRecord, job_manager
+from .markdown_builder import build_markdown_archive
 from .models import (
     DirectionType,
     DocumentBlock,
@@ -1716,6 +1717,23 @@ def api_preview_book(
     if summary["capture_state"] in ("partial", "incomplete", "unverified"):
         is_partial_preview = True
     cover_path = ws.cover_path()
+    editions = summary["editions"]
+    if chosen == "images":
+        can_export_markdown = False
+    elif chosen == "original":
+        can_export_markdown = bool(orig_blocks) and not orig_partial and (
+            summary["capture_state"] == "complete"
+            or bool(editions.get("original", {}).get("ready"))
+        )
+    elif chosen in LANGUAGE_NAMES:
+        if versioned_doc is not None:
+            can_export_markdown = True
+        elif translated and translated[0] and not translated[2]:
+            can_export_markdown = ws.translated_doc_path(chosen).is_file()
+        else:
+            can_export_markdown = False
+    else:
+        can_export_markdown = False
 
     return {
         "book_id": ws.book_id,
@@ -1732,11 +1750,56 @@ def api_preview_book(
         "active_translation_id": active_translation_id,
         "active_translation_filename": active_translation_filename,
         "is_partial_preview": is_partial_preview,
+        "can_export_markdown": can_export_markdown,
         "processed_pages": processed_pages,
-        "editions": summary["editions"],
+        "editions": editions,
         "cover_url": f"/api/books/{ws.book_id}/assets/{cover_path.name}" if cover_path else "",
         "chapters": chapters,
     }
+
+
+@app.get("/api/books/{book_id}/export-markdown")
+def api_export_markdown(
+    book_id: str,
+    mode: str = "original",
+    target_lang: str = "vi",
+    translation_id: str = "",
+    source_version_id: str = "",
+):
+    ws = _resolve_book(book_id)
+    raw_mode = (mode or "original").strip().lower()
+    resolved_mode: OutputMode = "original"
+    resolved_lang = target_lang
+    if raw_mode == "original":
+        resolved_mode = "original"
+    elif raw_mode == "translated":
+        resolved_mode = "translated"
+    elif raw_mode in LANGUAGE_NAMES or re.fullmatch(r"[a-z]{2,3}", raw_mode):
+        resolved_mode = "translated"
+        resolved_lang = raw_mode
+    else:
+        raise HTTPException(status_code=422, detail="Chế độ xuất Markdown không hợp lệ.")
+
+    try:
+        zip_bytes, zip_filename = build_markdown_archive(
+            workspace=ws,
+            mode=resolved_mode,
+            target_lang=resolved_lang,
+            translation_id=translation_id.strip(),
+            source_version_id=source_version_id.strip(),
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{zip_filename}"',
+        },
+    )
 
 
 @app.get("/api/books/{book_id}/exports/{filename}")

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ebooklib import epub
 
-from .models import DocumentBlock, MergedDocument, OutputMode, TranslatedDocument, utc_now_iso
+from .models import BookMetadata, DocumentBlock, MergedDocument, OutputMode, TranslatedDocument, utc_now_iso
 from .storage import BookWorkspace, atomic_write_json, document_fingerprint, slugify
 from .toc_utils import DEFAULT_INTRO_TITLES, group_blocks_into_chapters, load_book_toc_context
 
@@ -241,15 +241,12 @@ def _group_blocks_into_chapters(
     return final_chapters
 
 
-def build_epub_file(
+def resolve_book_title_author(
     workspace: BookWorkspace,
-    mode: OutputMode = "original",
-    target_lang: str = "vi",
     title_override: str | None = None,
     author_override: str | None = None,
-    output_path: Path | None = None,
-    translated_doc_override: Path | None = None,
-) -> Path:
+) -> tuple[BookMetadata, str, str]:
+    """Resolve effective book title and author, falling back to publisher metadata."""
     meta = workspace.load_metadata()
     book_title = (title_override or meta.title or workspace.book_id).strip()
     book_author = (author_override or meta.author or "Unknown").strip()
@@ -273,6 +270,21 @@ def build_epub_file(
                 book_author = pub_author
         except Exception:
             pass
+    return meta, book_title, book_author
+
+
+def build_epub_file(
+    workspace: BookWorkspace,
+    mode: OutputMode = "original",
+    target_lang: str = "vi",
+    title_override: str | None = None,
+    author_override: str | None = None,
+    output_path: Path | None = None,
+    translated_doc_override: Path | None = None,
+) -> Path:
+    meta, book_title, book_author = resolve_book_title_author(
+        workspace, title_override=title_override, author_override=author_override
+    )
 
     if meta.source_type == "autopilot":
         is_placeholder_title = book_title.lower() in {

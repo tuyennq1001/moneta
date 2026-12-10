@@ -944,7 +944,7 @@ body {
 }
 .reader-left { grid-column: 1 / -1; }
 .reader-left, .reader-right { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.reader-left #readerDownloadBtn { margin-left: auto; flex-shrink: 0; }
+.reader-download-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .reader-book-info { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .reader-book-info strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .reader-right { justify-content: flex-end; flex-wrap: wrap; }
