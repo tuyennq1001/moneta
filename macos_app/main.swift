@@ -1,7 +1,7 @@
 import Cocoa
 import WebKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var serverProcess: Process?
@@ -89,6 +89,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         appMenuItem.submenu = appMenu
 
         appMenu.addItem(withTitle: "About \(appTitle)", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        #if DEBUG
+        let updateItem = NSMenuItem(title: "Check for Updates… (Tắt ở bản Dev)", action: nil, keyEquivalent: "")
+        updateItem.isEnabled = false
+        appMenu.addItem(updateItem)
+        #else
+        let updateItem = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdatesFromMenu), keyEquivalent: "")
+        updateItem.target = self
+        appMenu.addItem(updateItem)
+        #endif
         appMenu.addItem(NSMenuItem.separator())
         let reloadItem = NSMenuItem(title: "Reload Page", action: #selector(reloadWebView), keyEquivalent: "r")
         reloadItem.target = self
@@ -125,6 +134,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         webView?.reloadFromOrigin()
     }
 
+    #if !DEBUG
+    @objc private func checkForUpdatesFromMenu() {
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        webView?.evaluateJavaScript("window.monetaCheckForUpdatesFromMenu?.()", completionHandler: nil)
+    }
+    #endif
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if let action = message.body as? String, action == "quitForUpdate" {
+            DispatchQueue.main.async {
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
     private func makeFreshRequest(url: URL) -> URLRequest {
         URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
     }
@@ -143,6 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.setFrame(screenFrame, display: false)
 
         let config = WKWebViewConfiguration()
+        config.userContentController.add(self, name: "monetaApp")
         #if DEBUG
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         #endif

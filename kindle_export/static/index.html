@@ -84,6 +84,20 @@
         </div>
       </section>
 
+      <!-- App Update Banner (Production only) -->
+      <section id="appUpdateBanner" class="card app-update-banner" hidden aria-live="polite">
+        <div>
+          <strong id="appUpdateBannerTitle">Có bản cập nhật mới</strong>
+          <p id="appUpdateBannerDesc" class="banner-desc"></p>
+        </div>
+        <div class="banner-actions">
+          <button id="bannerDownloadUpdateBtn" type="button" class="btn btn-primary btn-sm" hidden>Tải bản mới</button>
+          <button id="bannerInstallUpdateBtn" type="button" class="btn btn-primary btn-sm" hidden>Cài đặt &amp; khởi động lại</button>
+          <a id="bannerOpenReleaseLink" class="btn btn-secondary btn-sm" target="_blank" rel="noopener" hidden>Mở trang phát hành</a>
+          <button id="bannerDismissUpdateBtn" type="button" class="btn btn-secondary btn-sm" data-icon="close" data-tooltip="Ẩn thông báo" aria-label="Ẩn thông báo"></button>
+        </div>
+      </section>
+
       <!-- VIEW A: NEW BOOK / AUTOPILOT -->
       <section id="viewNew" class="view-section">
         <!-- Persistent Batch Queue Card -->
@@ -714,6 +728,43 @@
                 <input id="setGeminiTranslateModel" type="text" value="gemini-3-flash-preview" />
               </div>
             </div>
+          </details>
+        </section>
+
+        <section class="settings-section" aria-labelledby="settingsUpdatesTitle">
+          <div class="settings-section-heading">
+            <h4 id="settingsUpdatesTitle">Cập nhật ứng dụng</h4>
+            <p>Kiểm tra phiên bản mới từ GitHub Releases (tự động tắt trên bản Dev).</p>
+          </div>
+          <div class="settings-update-card">
+            <div class="settings-update-meta">
+              <div class="settings-update-version-row">
+                <strong id="setUpdateCurrentVersion">Moneta</strong>
+                <span id="setUpdateEnvBadge" class="status-pill">PROD</span>
+              </div>
+              <p id="setUpdateStatusText" class="settings-status" role="status" aria-live="polite"></p>
+              <p id="setUpdateCheckedMeta" class="muted-text settings-update-sub"></p>
+            </div>
+            <div class="settings-account-actions">
+              <button id="setCheckUpdatesBtn" type="button" class="btn btn-secondary btn-sm">Kiểm tra cập nhật</button>
+              <button id="setDownloadUpdateBtn" type="button" class="btn btn-primary btn-sm" hidden>Tải bản mới</button>
+              <button id="setInstallUpdateBtn" type="button" class="btn btn-primary btn-sm" hidden>Cài đặt &amp; khởi động lại</button>
+              <a id="setOpenReleaseLink" class="btn btn-secondary btn-sm" target="_blank" rel="noopener" hidden>Xem trên GitHub</a>
+            </div>
+          </div>
+          <div class="settings-update-toggles">
+            <label class="settings-check-row">
+              <input id="setAutoCheckUpdates" type="checkbox" checked />
+              <span>Tự động kiểm tra cập nhật khi mở ứng dụng (chỉ bản Production)</span>
+            </label>
+            <label class="settings-check-row">
+              <input id="setAutoDownloadUpdates" type="checkbox" checked />
+              <span>Tự động tải ngầm bản cập nhật trong nền (Silent Background Download)</span>
+            </label>
+          </div>
+          <details id="setUpdateNotesWrap" class="settings-update-notes" hidden>
+            <summary class="advanced-summary">Chi tiết phiên bản mới</summary>
+            <pre id="setUpdateNotesBody" class="settings-update-notes-body"></pre>
           </details>
         </section>
         </div>

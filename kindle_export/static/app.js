@@ -26,6 +26,9 @@ let shelfStatusFilter = "all";
 let shelfShowExtras = false;
 let batchQueueState = null;
 let lastBatchSignature = "";
+let updateState = null;
+let updateActionBusy = false;
+let updateBannerDismissedVersion = "";
 
 const SPEED_HINTS = {
   safe: "🛡️ 2.2–4.8s/trang + tự nghỉ 8–15s mỗi 25–40 trang; tự giới hạn tối đa 3 cuốn tải mới/ngày (cuốn dư chờ sang ngày mới).",
@@ -293,6 +296,214 @@ async function loadEnvironmentLabel() {
     }
   } catch (_) {}
 }
+
+function formatUpdateBytes(bytes) {
+  const num = Number(bytes || 0);
+  if (num <= 0) return "";
+  if (num < 1024 * 1024) return `${Math.max(1, Math.round(num / 1024))} KB`;
+  return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function renderUpdateUI() {
+  const state = updateState;
+  const currentVersion = state?.current_version || settingsData?.app_version || "";
+  const env = state?.env || settingsData?.app_env || "prod";
+  const supported = state ? Boolean(state.supported) : env !== "dev";
+
+  if ($("setUpdateCurrentVersion")) {
+    $("setUpdateCurrentVersion").textContent = currentVersion ? `Moneta v${currentVersion}` : "Moneta";
+  }
+  if ($("setUpdateEnvBadge")) {
+    const isDev = !supported;
+    $("setUpdateEnvBadge").textContent = isDev ? "DEV" : "PROD";
+    $("setUpdateEnvBadge").className = `status-pill ${isDev ? "status-warn" : "status-ok"}`;
+  }
+  if ($("setAutoCheckUpdates")) {
+    $("setAutoCheckUpdates").disabled = !supported;
+    if (!supported) $("setAutoCheckUpdates").checked = false;
+  }
+  if ($("setAutoDownloadUpdates")) {
+    $("setAutoDownloadUpdates").disabled = !supported || !Boolean($("setAutoCheckUpdates")?.checked);
+    if (!supported) $("setAutoDownloadUpdates").checked = false;
+  }
+  if ($("setCheckUpdatesBtn")) {
+    $("setCheckUpdatesBtn").disabled = !supported || updateActionBusy || state?.status === "checking";
+  }
+
+  const isDownloading = state?.download_state === "downloading";
+  const canDownload = Boolean(
+    supported &&
+      state?.update_available &&
+      state?.asset_url &&
+      !state?.can_install &&
+      !isDownloading &&
+      state?.download_state !== "ready"
+  );
+  const canInstall = Boolean(supported && state?.can_install);
+  const showReleaseLink = Boolean(
+    supported &&
+      state?.release_url &&
+      state?.update_available &&
+      (!state?.asset_url || state?.is_git_checkout)
+  );
+
+  let statusText = state?.message || "";
+  if (!supported) {
+    statusText = "Bản Dev tự động tắt cập nhật để không ghi đè mã nguồn và dữ liệu thử nghiệm.";
+  } else if (isDownloading) {
+    const dl = formatUpdateBytes(state.downloaded_bytes);
+    const total = formatUpdateBytes(state.total_bytes);
+    const pct =
+      state.total_bytes > 0
+        ? ` (${Math.min(100, Math.round((state.downloaded_bytes / state.total_bytes) * 100))}%)`
+        : "";
+    statusText = `Đang tải ngầm v${state.latest_version}${dl ? `: ${dl}${total ? ` / ${total}` : ""}${pct}` : "…"}`;
+  } else if (state?.update_available && state?.is_git_checkout && state?.download_state === "ready") {
+    statusText = `Đã tải v${state.latest_version} vào thư mục dữ liệu (đang chạy từ Git repo nên không tự ghi đè).`;
+  }
+
+  if ($("setUpdateStatusText")) {
+    $("setUpdateStatusText").textContent = statusText;
+  }
+  if ($("setUpdateCheckedMeta")) {
+    if (!supported) {
+      $("setUpdateCheckedMeta").textContent = "";
+    } else if (state?.checked_at) {
+      const formatted = SOURCE_VERSION_DATE_FORMATTER.format(new Date(state.checked_at));
+      $("setUpdateCheckedMeta").textContent = `Kiểm tra lần cuối: ${formatted}`;
+    } else {
+      $("setUpdateCheckedMeta").textContent = "Chưa kiểm tra từ GitHub Releases.";
+    }
+  }
+  if ($("setDownloadUpdateBtn")) {
+    $("setDownloadUpdateBtn").hidden = !canDownload;
+    $("setDownloadUpdateBtn").disabled = updateActionBusy;
+  }
+  if ($("setInstallUpdateBtn")) {
+    $("setInstallUpdateBtn").hidden = !canInstall;
+    $("setInstallUpdateBtn").disabled = updateActionBusy;
+  }
+  if ($("setOpenReleaseLink")) {
+    $("setOpenReleaseLink").hidden = !showReleaseLink;
+    if (state?.release_url) $("setOpenReleaseLink").href = state.release_url;
+  }
+  if ($("setUpdateNotesWrap") && $("setUpdateNotesBody")) {
+    const notes = String(state?.release_notes || "").trim();
+    $("setUpdateNotesWrap").hidden = !(supported && state?.update_available && notes);
+    $("setUpdateNotesBody").textContent = notes;
+  }
+
+  const banner = $("appUpdateBanner");
+  if (!banner) return;
+  const latestVer = String(state?.latest_version || "");
+  const shouldShowBanner = Boolean(
+    supported &&
+      state?.update_available &&
+      latestVer &&
+      updateBannerDismissedVersion !== latestVer &&
+      (canInstall || isDownloading || canDownload || showReleaseLink)
+  );
+  banner.hidden = !shouldShowBanner;
+  if (!shouldShowBanner) return;
+
+  $("appUpdateBannerTitle").textContent = canInstall
+    ? `Đã tải sẵn Moneta v${latestVer}`
+    : isDownloading
+    ? `Đang tải ngầm Moneta v${latestVer}…`
+    : `Có bản cập nhật mới: Moneta v${latestVer}`;
+  $("appUpdateBannerDesc").textContent = statusText;
+  $("bannerDownloadUpdateBtn").hidden = !canDownload;
+  $("bannerDownloadUpdateBtn").disabled = updateActionBusy;
+  $("bannerInstallUpdateBtn").hidden = !canInstall;
+  $("bannerInstallUpdateBtn").disabled = updateActionBusy;
+  $("bannerOpenReleaseLink").hidden = !showReleaseLink;
+  if (state?.release_url) $("bannerOpenReleaseLink").href = state.release_url;
+}
+
+async function loadUpdateStatus() {
+  try {
+    updateState = await api("/api/updates/status");
+    renderUpdateUI();
+  } catch (_) {}
+}
+
+async function checkForUpdatesNow() {
+  if (updateActionBusy) return;
+  updateActionBusy = true;
+  renderUpdateUI();
+  try {
+    const autoDownload = Boolean($("setAutoDownloadUpdates")?.checked ?? settingsData?.auto_download_updates);
+    updateState = await api("/api/updates/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_download: autoDownload })
+    });
+    updateBannerDismissedVersion = "";
+  } catch (err) {
+    if (updateState) {
+      updateState = { ...updateState, status: "error", message: err?.message || "Không kiểm tra được cập nhật." };
+    }
+  } finally {
+    updateActionBusy = false;
+    renderUpdateUI();
+  }
+}
+
+async function downloadUpdateNow() {
+  if (updateActionBusy) return;
+  updateActionBusy = true;
+  renderUpdateUI();
+  try {
+    updateState = await api("/api/updates/download", { method: "POST" });
+  } catch (err) {
+    alert(err?.message || "Không tải được bản cập nhật.");
+  } finally {
+    updateActionBusy = false;
+    renderUpdateUI();
+  }
+}
+
+async function installUpdateNow() {
+  if (updateActionBusy || !updateState?.can_install) return;
+  const targetVer = updateState.latest_version || "";
+  if (
+    !confirm(
+      `Moneta sẽ tạm đóng để cập nhật lên v${targetVer} và tự mở lại (dữ liệu sách được giữ nguyên). Tiếp tục?`
+    )
+  ) {
+    return;
+  }
+  updateActionBusy = true;
+  renderUpdateUI();
+  try {
+    const hasMacBridge = Boolean(window.webkit?.messageHandlers?.monetaApp);
+    const res = await api("/api/updates/install", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ quit_backend: !hasMacBridge })
+    });
+    if (updateState) {
+      updateState = { ...updateState, status: "installing", message: res?.message || "Đang cài đặt và khởi động lại…" };
+      renderUpdateUI();
+    }
+    if (hasMacBridge) {
+      window.webkit.messageHandlers.monetaApp.postMessage("quitForUpdate");
+    }
+  } catch (err) {
+    alert(err?.message || "Không thể cài đặt bản cập nhật.");
+  } finally {
+    updateActionBusy = false;
+    renderUpdateUI();
+  }
+}
+
+window.monetaCheckForUpdatesFromMenu = async function () {
+  await openSettingsModal(null, "general");
+  $("settingsUpdatesTitle")?.scrollIntoView({ behavior: "smooth", block: "center" });
+  if (updateState?.supported) {
+    await checkForUpdatesNow();
+  }
+};
 
 function escapeHtml(str) {
   return String(str || "")
@@ -4922,6 +5133,10 @@ async function openSettingsModal(event, initialTab = "general") {
     if ($("setGeminiKey")) $("setGeminiKey").value = settingsData.gemini_api_key || "";
     if ($("setGeminiOcrModel")) $("setGeminiOcrModel").value = settingsData.gemini_ocr_model || "gemini-3-flash-preview";
     if ($("setGeminiTranslateModel")) $("setGeminiTranslateModel").value = settingsData.gemini_translate_model || "gemini-3-flash-preview";
+    if ($("setAutoCheckUpdates")) $("setAutoCheckUpdates").checked = settingsData.auto_check_updates !== false;
+    if ($("setAutoDownloadUpdates")) $("setAutoDownloadUpdates").checked = settingsData.auto_download_updates !== false;
+    renderUpdateUI();
+    loadUpdateStatus().catch(() => {});
 
     const clonedStyles = getAllStyles().map((st) => ({ ...st }));
     const defaultStyleId = getDefaultTranslationStyle();
@@ -5107,6 +5322,18 @@ $("loginGeminiSubBtn").addEventListener("click", () => triggerSubLogin("gemini_s
 $("loginChatgptSubBtn").addEventListener("click", () => triggerSubLogin("chatgpt_sub"));
 $("bannerLoginGeminiBtn").addEventListener("click", () => triggerSubLogin("gemini_sub"));
 $("bannerLoginChatgptBtn").addEventListener("click", () => triggerSubLogin("chatgpt_sub"));
+$("setCheckUpdatesBtn")?.addEventListener("click", checkForUpdatesNow);
+$("setDownloadUpdateBtn")?.addEventListener("click", downloadUpdateNow);
+$("bannerDownloadUpdateBtn")?.addEventListener("click", downloadUpdateNow);
+$("setInstallUpdateBtn")?.addEventListener("click", installUpdateNow);
+$("bannerInstallUpdateBtn")?.addEventListener("click", installUpdateNow);
+$("bannerDismissUpdateBtn")?.addEventListener("click", () => {
+  updateBannerDismissedVersion = String(updateState?.latest_version || "");
+  renderUpdateUI();
+});
+$("setAutoCheckUpdates")?.addEventListener("change", () => {
+  renderUpdateUI();
+});
 
 async function persistSettingsModal() {
   const seq = ++settingsSaveSeq;
@@ -5180,6 +5407,12 @@ async function persistSettingsModal() {
         gemini_api_key: $("setGeminiKey").value.trim(),
         gemini_ocr_model: $("setGeminiOcrModel").value.trim() || "gemini-3-flash-preview",
         gemini_translate_model: $("setGeminiTranslateModel").value.trim() || "gemini-3-flash-preview",
+        auto_check_updates: settingsData?.updates_supported === false
+          ? settingsData.auto_check_updates
+          : Boolean($("setAutoCheckUpdates")?.checked),
+        auto_download_updates: settingsData?.updates_supported === false
+          ? settingsData.auto_download_updates
+          : Boolean($("setAutoDownloadUpdates")?.checked),
         default_translation_style: defaultStyleToSave,
         custom_translation_styles: payloadStyles,
         system_prompt_template: systemPromptToSave
@@ -5203,6 +5436,12 @@ async function persistSettingsModal() {
 async function pollLoop() {
   try {
     await loadAmazonStatus();
+    if (
+      typeof updateState !== "undefined" &&
+      (updateState?.download_state === "downloading" || updateState?.status === "checking")
+    ) {
+      await loadUpdateStatus();
+    }
     const hasSidebarRunning = books.some((b) => b.latest_job?.status === "running");
     const batchRunning =
       typeof batchQueueState !== "undefined" && batchQueueState?.status === "running";
@@ -5258,6 +5497,7 @@ async function pollLoop() {
   bindGlobalTooltipListeners();
   await loadEnvironmentLabel();
   await loadSettings();
+  await loadUpdateStatus();
   await loadAutoTranslationModel();
   await loadAmazonStatus();
   await loadBooks(true);
