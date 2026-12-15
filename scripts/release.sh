@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${1:-}"
+PUBLISH_FLAG="${2:-}"
 APP_BUNDLE="$ROOT_DIR/Moneta.app"
 DIST_DIR="$ROOT_DIR/dist"
 VERSION_BACKUP_DIR=""
@@ -11,9 +12,13 @@ PACKAGE_DIR=""
 APP_PID=""
 RELEASE_COMPLETE=0
 
-if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "Usage: $0 <major.minor.patch>" >&2
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ -n "$PUBLISH_FLAG" && "$PUBLISH_FLAG" != "--publish" ]]; then
+  echo "Usage: $0 <major.minor.patch> [--publish]" >&2
   exit 2
+fi
+if [[ "$PUBLISH_FLAG" == "--publish" ]] && ! command -v gh >/dev/null 2>&1; then
+  echo "Required tool for --publish not found: gh" >&2
+  exit 1
 fi
 for tool in swiftc codesign ditto node curl osascript; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -102,10 +107,22 @@ ditto "$ROOT_DIR/chrome_extension" "$PACKAGE_DIR/Moneta/chrome_extension"
 ditto "$ROOT_DIR/scripts" "$PACKAGE_DIR/Moneta/scripts"
 cp "$ROOT_DIR/cli.py" "$ROOT_DIR/pyproject.toml" "$ROOT_DIR/requirements.txt" \
   "$ROOT_DIR/start.sh" "$ROOT_DIR/README.md" "$PACKAGE_DIR/Moneta/"
-ditto -c -k --sequesterRsrc --keepParent "$PACKAGE_DIR/Moneta" \
-  "$DIST_DIR/Moneta-v$VERSION-macos-arm64.zip"
-ditto -c -k --sequesterRsrc "$ROOT_DIR/chrome_extension" \
-  "$DIST_DIR/Moneta-Kindle-Bridge-v$VERSION.zip"
+MAC_ZIP="$DIST_DIR/Moneta-v$VERSION-macos-arm64.zip"
+EXT_ZIP="$DIST_DIR/Moneta-Kindle-Bridge-v$VERSION.zip"
+ditto -c -k --sequesterRsrc --keepParent "$PACKAGE_DIR/Moneta" "$MAC_ZIP"
+ditto -c -k --sequesterRsrc "$ROOT_DIR/chrome_extension" "$EXT_ZIP"
+(cd "$DIST_DIR" && shasum -a 256 "$(basename "$MAC_ZIP")" > "$(basename "$MAC_ZIP").sha256")
+(cd "$DIST_DIR" && shasum -a 256 "$(basename "$EXT_ZIP")" > "$(basename "$EXT_ZIP").sha256")
 
 RELEASE_COMPLETE=1
 echo "Created local ad-hoc release packages in $DIST_DIR"
+
+if [[ "$PUBLISH_FLAG" == "--publish" ]]; then
+  TAG="v$VERSION"
+  gh release create "$TAG" \
+    "$MAC_ZIP" "${MAC_ZIP}.sha256" \
+    "$EXT_ZIP" "${EXT_ZIP}.sha256" \
+    --title "Moneta $TAG" \
+    --generate-notes
+  echo "Published GitHub Release $TAG"
+fi

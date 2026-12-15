@@ -71,6 +71,8 @@ class AppSettings(BaseModel):
     default_translation_style: str = "auto"
     custom_translation_styles: list[TranslationStyleDefinition] = Field(default_factory=list)
     system_prompt_template: str = ""
+    auto_check_updates: bool = True
+    auto_download_updates: bool = True
 
     def effective_openai_key(self) -> str:
         return (self.openai_api_key or os.getenv("OPENAI_API_KEY", "")).strip()
@@ -173,5 +175,8 @@ def public_settings_dict(settings: AppSettings | None = None) -> dict[str, Any]:
     d["default_system_prompt_template"] = DEFAULT_SYSTEM_PROMPT_TEMPLATE
     d["system_prompt_variables"] = SYSTEM_PROMPT_VARIABLES
     d["system_prompt_warnings"] = validate_system_prompt_template(s.system_prompt_template)
+    d["app_env"] = APP_ENV
+    d["app_version"] = APP_VERSION
+    d["updates_supported"] = APP_ENV == "prod"
     d.update(check_subscription_status())
     return d

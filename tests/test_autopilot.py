@@ -1053,3 +1053,65 @@ def test_amazon_status_normalizes_cached_ebook_sample_flags(
     books = res.json()["library"]["books"]
     assert books[0]["is_sample"] is False
     assert books[1]["is_sample"] is True
+
+
+def test_is_auth_redirect_detects_landing_and_signin_pages() -> None:
+    assert autopilot_web._is_auth_redirect("https://read.amazon.co.jp/landing") is True
+    assert autopilot_web._is_auth_redirect("https://read.amazon.com/landing?ref_=kcr") is True
+    assert autopilot_web._is_auth_redirect("https://read.amazon.co.jp/signin") is True
+    assert autopilot_web._is_auth_redirect("https://www.amazon.co.jp/ap/signin?openid.ns=x") is True
+    assert autopilot_web._is_auth_redirect("https://read.amazon.co.jp/kindle-library") is False
+    assert autopilot_web._is_auth_redirect("https://read.amazon.co.jp/?asin=B0873ZP491") is False
+
+
+@pytest.mark.parametrize("mode", ["landing_url", "api_401"])
+def test_sync_kindle_library_raises_auth_expired_and_preserves_cache(
+    tmp_path: Path, monkeypatch, mode: str
+) -> None:
+    cache_path = tmp_path / "kindle_library.json"
+    existing_payload = {
+        "domain": "read.amazon.co.jp",
+        "synced_at": "2026-12-01T00:00:00+00:00",
+        "books": [{"asin": "B0873ZP491", "title": "Cached Book"}],
+    }
+    atomic_write_json(cache_path, existing_payload)
+    monkeypatch.setattr(autopilot_web, "CHROME_PROFILE_DIR", tmp_path / "profile")
+    monkeypatch.setattr(autopilot_web, "KINDLE_LIBRARY_CACHE", cache_path)
+
+    class FakePage:
+        url = (
+            "https://read.amazon.co.jp/landing"
+            if mode == "landing_url"
+            else "https://read.amazon.co.jp/kindle-library"
+        )
+
+        def goto(self, *args, **kwargs):
+            pass
+
+        def wait_for_timeout(self, ms):
+            pass
+
+        def evaluate(self, script, arg=None):
+            if "paginationToken" in script:
+                return {
+                    "ok": False,
+                    "authExpired": True,
+                    "status": 401,
+                    "url": "https://read.amazon.co.jp/landing",
+                }
+            return []
+
+    context = SimpleNamespace(pages=[FakePage()], close=lambda: None)
+    chromium = SimpleNamespace(launch_persistent_context=lambda **kwargs: context)
+    monkeypatch.setattr(
+        autopilot_web,
+        "_get_sync_playwright",
+        lambda: lambda: nullcontext(SimpleNamespace(chromium=chromium)),
+    )
+
+    with pytest.raises(autopilot_web.AmazonAuthExpiredError):
+        autopilot_web.sync_kindle_library(domain="read.amazon.co.jp")
+
+    preserved = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert preserved == existing_payload
+

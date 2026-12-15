@@ -5,9 +5,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -89,6 +91,14 @@ from .translation_styles import (
     resolve_effective_style,
     validate_system_prompt_template,
 )
+from .updater import (
+    check_for_updates,
+    get_update_status,
+    is_update_supported,
+    prepare_and_launch_update,
+    start_background_download,
+    start_periodic_update_checks,
+)
 
 VI_LANG_LABELS = {
     "ja": "Tiếng Nhật",
@@ -142,7 +152,15 @@ def _require_verified_autopilot_capture(
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-app = FastAPI(title="Moneta", version=APP_VERSION)
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        start_periodic_update_checks(initial_delay_sec=8.0)
+    yield
+
+
+app = FastAPI(title="Moneta", version=APP_VERSION, lifespan=_app_lifespan)
 
 # Allow Chrome Extension & localhost requests
 app.add_middleware(
@@ -333,9 +351,71 @@ class BatchQueueStopRequest(BaseModel):
     cancel_remaining: bool = False
 
 
+class UpdateCheckRequest(BaseModel):
+    auto_download: bool | None = None
+
+
+class UpdateInstallRequest(BaseModel):
+    quit_backend: bool = False
+
+
+def _has_active_work_for_update() -> bool:
+    if job_manager.has_running_jobs():
+        return True
+    if get_browser_session_status().get("active"):
+        return True
+    return batch_queue.get_state().get("status") == "running"
+
+
 @app.get("/api/health")
 def health_check() -> dict[str, Any]:
     return {"ok": True, "service": "moneta", "env": APP_ENV, "version": APP_VERSION}
+
+
+@app.get("/api/updates/status")
+def api_updates_status() -> dict[str, Any]:
+    return get_update_status()
+
+
+@app.post("/api/updates/check")
+def api_updates_check(req: UpdateCheckRequest | None = None) -> dict[str, Any]:
+    if not is_update_supported():
+        return get_update_status()
+    settings = load_settings()
+    auto_dl = (
+        bool(req.auto_download)
+        if req is not None and req.auto_download is not None
+        else bool(settings.auto_download_updates)
+    )
+    return check_for_updates(auto_download=auto_dl)
+
+
+@app.post("/api/updates/download")
+def api_updates_download() -> dict[str, Any]:
+    if not is_update_supported():
+        raise HTTPException(status_code=400, detail="Bản Dev tắt tính năng tải cập nhật.")
+    try:
+        return start_background_download()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/updates/install")
+def api_updates_install(req: UpdateInstallRequest | None = None) -> dict[str, Any]:
+    if not is_update_supported():
+        raise HTTPException(status_code=400, detail="Bản Dev tắt tính năng cài đặt cập nhật.")
+    try:
+        res = prepare_and_launch_update(
+            has_active_work_fn=_has_active_work_for_update,
+            server_pid=os.getpid(),
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if req and req.quit_backend:
+        timer = threading.Timer(0.4, lambda: os.kill(os.getpid(), signal.SIGTERM))
+        timer.daemon = True
+        timer.start()
+    return res
 
 
 @app.get("/api/settings")

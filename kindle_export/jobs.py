@@ -84,6 +84,10 @@ class JobManager:
         with self._lock:
             return self._jobs.get(job_id)
 
+    def has_running_jobs(self) -> bool:
+        with self._lock:
+            return any(j.status == "running" for j in self._jobs.values())
+
     def stop_book_job(self, book_id: str) -> bool:
         with self._lock:
             jid = self._book_active_job.get(book_id)

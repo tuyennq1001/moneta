@@ -526,8 +526,15 @@ def extract_render_tar_metadata(tar_bytes: bytes) -> dict[str, Any]:
 
 
 def _is_auth_redirect(url_str: str) -> bool:
-    u = (url_str or "").lower()
-    return any(p in u for p in ("/ap/signin", "/ap/mfa", "/ap/cvf", "/ap/register"))
+    u = (url_str or "").strip().lower()
+    if not u:
+        return False
+    if any(p in u for p in ("/ap/signin", "/ap/mfa", "/ap/cvf", "/ap/register")):
+        return True
+    parsed = urlparse(u)
+    host = (parsed.netloc or "").split(":")[0]
+    path = (parsed.path or "").rstrip("/")
+    return "read.amazon." in host and path in ("/landing", "/signin", "/login")
 
 
 def apply_library_book_flags(entry: dict[str, Any]) -> dict[str, Any]:
@@ -624,8 +631,20 @@ def _fetch_library_via_api(
                     credentials: 'include',
                     headers: { 'Accept': 'application/json' }
                   });
-                  if (!resp.ok) return { ok: false, status: resp.status };
-                  const data = await resp.json();
+                  const respUrl = String(resp.url || '');
+                  const pageUrl = String(location.href || '');
+                  if (resp.status === 401 || resp.status === 403) {
+                    return { ok: false, authExpired: true, status: resp.status, url: respUrl || pageUrl };
+                  }
+                  if (!resp.ok) {
+                    return { ok: false, status: resp.status, url: respUrl };
+                  }
+                  let data;
+                  try {
+                    data = await resp.json();
+                  } catch (_) {
+                    return { ok: false, authExpired: true, status: resp.status, url: respUrl || pageUrl };
+                  }
                   return {
                     ok: true,
                     itemsList: Array.isArray(data?.itemsList) ? data.itemsList : [],
@@ -638,6 +657,12 @@ def _fetch_library_via_api(
             break
 
         if not isinstance(payload, dict) or not payload.get("ok"):
+            if isinstance(payload, dict) and (
+                payload.get("authExpired") or _is_auth_redirect(str(payload.get("url") or ""))
+            ):
+                raise AmazonAuthExpiredError(
+                    "Phiên đăng nhập Amazon chưa có hoặc đã hết hạn. Hãy bấm '🔑 Đăng nhập Amazon' trước."
+                )
             break
 
         raw_items = payload.get("itemsList") or []
@@ -764,12 +789,26 @@ def _extract_kindle_library_from_page(
     stop_event: threading.Event | None = None,
     progress_cb: ProgressCallback | None = None,
 ) -> list[dict[str, Any]]:
+    if _is_auth_redirect(getattr(page, "url", "")):
+        raise AmazonAuthExpiredError(
+            "Phiên đăng nhập Amazon chưa có hoặc đã hết hạn. Hãy bấm '🔑 Đăng nhập Amazon' trước."
+        )
+
     books = _fetch_library_via_api(page, domain, stop_event=stop_event, progress_cb=progress_cb)
     if not books and not (stop_event and stop_event.is_set()):
+        if _is_auth_redirect(getattr(page, "url", "")):
+            raise AmazonAuthExpiredError(
+                "Phiên đăng nhập Amazon chưa có hoặc đã hết hạn. Hãy bấm '🔑 Đăng nhập Amazon' trước."
+            )
         books = _scrape_library_via_dom(page, domain, stop_event=stop_event, progress_cb=progress_cb)
 
     if stop_event and stop_event.is_set():
         raise RuntimeError("Đã dừng đồng bộ thư viện Kindle.")
+
+    if not books and _is_auth_redirect(getattr(page, "url", "")):
+        raise AmazonAuthExpiredError(
+            "Phiên đăng nhập Amazon chưa có hoặc đã hết hạn. Hãy bấm '🔑 Đăng nhập Amazon' trước."
+        )
 
     atomic_write_json(
         KINDLE_LIBRARY_CACHE,
