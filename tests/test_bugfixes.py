@@ -664,6 +664,28 @@ ctx._render();
 if (el("setLoginAmazonJpBtn").disabled !== false) {{
   throw new Error("Expected setLoginAmazonJpBtn re-enabled when loginRequired is true");
 }}
+
+ctx.amazonLoginRequired = false;
+ctx.amazonStatus = {{
+  has_profile: true,
+  auth_job: {{ status: "completed", updated_at: "2026-12-01T00:00:00Z" }},
+  library_job: {{
+    status: "failed",
+    updated_at: "2026-12-15T05:51:35Z",
+    error: "Phiên đăng nhập Amazon chưa có hoặc đã hết hạn. Hãy bấm '🔑 Đăng nhập Amazon' trước."
+  }},
+  browser_session: null
+}};
+ctx._render();
+if (el("amazonLoginBtn").hidden !== false || el("setLoginAmazonJpBtn").disabled !== false) {{
+  throw new Error("Expected login controls re-enabled when latest library_job failed with auth expiry");
+}}
+
+ctx.amazonStatus.auth_job = {{ status: "completed", updated_at: "2026-12-15T06:00:00Z" }};
+ctx._render();
+if (el("amazonLoginBtn").hidden !== true || el("setLoginAmazonJpBtn").disabled !== true) {{
+  throw new Error("Expected login controls restored after newer auth_job completed");
+}}
 """
     run = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr + run.stdout
@@ -825,6 +847,66 @@ def test_modals_dismiss_on_backdrop_esc_header_and_fit_viewport():
     assert "max-height: calc(100dvh - 32px);" in css
     assert ".settings-modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto;" in css
     assert ".settings-modal-footer {\n  flex: 0 0 auto;" in css
+
+
+def test_amazon_shelf_empty_state_shows_login_when_session_expired():
+    import subprocess
+    from pathlib import Path
+
+    app_js = (
+        Path(__file__).resolve().parents[1]
+        / "kindle_export"
+        / "static"
+        / "app.js"
+    ).read_text(encoding="utf-8")
+
+    auth_helpers = app_js[
+        app_js.index("function isAmazonSessionError(message)") : app_js.index(
+            "function syncAmazonCaptureButtons()"
+        )
+    ]
+    shelf_start = app_js.index("function renderAmazonShelf()")
+    shelf_end = app_js.index("emptyEl.hidden = true;", shelf_start)
+    shelf_snippet = app_js[shelf_start:shelf_end] + "\n}\n"
+
+    node_script = f"""
+const vm = require("vm");
+const elements = new Map();
+function el(id) {{
+  if (!elements.has(id)) {{
+    elements.set(id, {{ id, hidden: false, disabled: false, textContent: "" }});
+  }}
+  return elements.get(id);
+}}
+const ctx = {{
+  $: (id) => el(id),
+  amazonLoginRequired: false,
+  amazonLoginError: "",
+  amazonStatus: {{
+    has_profile: true,
+    library: {{ books: [] }},
+    auth_job: null,
+    library_job: {{
+      status: "failed",
+      error: "Phiên đăng nhập Amazon chưa có hoặc đã hết hạn. Hãy bấm '🔑 Đăng nhập Amazon' trước."
+    }}
+  }},
+}};
+vm.runInNewContext({(auth_helpers + shelf_snippet)!r} + "; this._renderShelf = renderAmazonShelf;", ctx);
+ctx._renderShelf();
+if (el("shelfEmptyLoginBtn").hidden !== false) {{
+  throw new Error("Expected shelfEmptyLoginBtn visible when session expired despite has_profile=true");
+}}
+if (el("shelfEmptySyncBtn").hidden !== true) {{
+  throw new Error("Expected shelfEmptySyncBtn hidden when login is required");
+}}
+if (!el("shelfEmptyText").textContent.includes("hết hạn")) {{
+  throw new Error("Expected expired-session hint in shelfEmptyText");
+}}
+"""
+    run = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr + run.stdout
+
 
 
 

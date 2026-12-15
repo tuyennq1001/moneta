@@ -838,6 +838,31 @@ function isAmazonSessionError(message) {
   return /Phiên đăng nhập Amazon (?:chưa có|đã hết hạn)/i.test(String(message || ""));
 }
 
+function isLatestLibraryAuthError(status = amazonStatus) {
+  const libJob = status?.library_job;
+  if (libJob?.status !== "failed") return false;
+  if (!isAmazonSessionError(libJob.error || libJob.message)) return false;
+  const authJob = status?.auth_job;
+  if (authJob?.status === "completed") {
+    const authTs = Date.parse(authJob.updated_at || authJob.created_at || "") || 0;
+    const libTs = Date.parse(libJob.updated_at || libJob.created_at || "") || 0;
+    if (authTs > libTs) return false;
+  }
+  return true;
+}
+
+function isAmazonLoginRequired(status = amazonStatus) {
+  const hasProfile = Boolean(status?.has_profile);
+  const failed = status?.auth_job?.status === "failed";
+  return (
+    !hasProfile ||
+    failed ||
+    isLatestLibraryAuthError(status) ||
+    amazonLoginRequired ||
+    Boolean(amazonLoginError)
+  );
+}
+
 function syncAmazonCaptureButtons() {
   const busy = isAmazonLoginBusy();
   const browserBusy = Boolean(amazonStatus?.browser_session?.active);
@@ -856,9 +881,13 @@ function renderAmazonLoginState() {
   const busy = isAmazonLoginBusy();
   const stopping = running && (amazonStopPending || job.stop_requested);
   const hasProfile = Boolean(amazonStatus?.has_profile);
-  const profileLabel = hasProfile ? "Có hồ sơ Chrome đã lưu" : "Chưa đăng nhập";
-  const loginRequired = !hasProfile || failed || amazonLoginRequired || Boolean(amazonLoginError);
+  const loginRequired = isAmazonLoginRequired();
   const alreadyLoggedIn = hasProfile && !loginRequired;
+  const profileLabel = !hasProfile
+    ? "Chưa đăng nhập"
+    : loginRequired
+    ? "Cần đăng nhập lại"
+    : "Có hồ sơ Chrome đã lưu";
   const busyLabel = stopping ? "Đang dừng đăng nhập" : "Đang chờ đăng nhập";
   const statusMessage = busy
     ? stopping
@@ -911,9 +940,12 @@ async function loadAmazonStatus() {
     if (revision !== amazonStatusRevision) return;
     const libraryChanged = JSON.stringify(amazonStatus?.library) !== JSON.stringify(status.library);
     const batchChanged = JSON.stringify(batchQueueState) !== JSON.stringify(status.batch_queue || null);
+    const prevLoginRequired = isAmazonLoginRequired(amazonStatus);
     amazonStatus = status;
     batchQueueState = status.batch_queue || null;
-    if (status.auth_job?.status === "failed") amazonLoginRequired = true;
+    if (status.auth_job?.status === "failed" || isLatestLibraryAuthError(status)) {
+      amazonLoginRequired = true;
+    }
     if (
       status.auth_job?.status === "completed" &&
       status.auth_job.job_id === amazonLoginAttemptId
@@ -921,6 +953,7 @@ async function loadAmazonStatus() {
       amazonLoginRequired = false;
       amazonLoginAttemptId = "";
     }
+    const loginStateChanged = prevLoginRequired !== isAmazonLoginRequired(status);
     const nextSig = (batchQueueState?.items || [])
       .map((it) => `${it.item_id}:${it.status}:${it.output_epub || ""}`)
       .join("|");
@@ -932,7 +965,7 @@ async function loadAmazonStatus() {
       }
     }
     renderAmazonLoginState();
-    if (libraryChanged || batchChanged) {
+    if (libraryChanged || batchChanged || loginStateChanged) {
       renderBatchQueue();
       renderAmazonShelf();
     }
@@ -1293,14 +1326,17 @@ function renderAmazonShelf() {
   }
 
   if (!libBooks.length) {
+    const loginRequired = isAmazonLoginRequired();
     toolbarEl.hidden = true;
     listEl.hidden = true;
     emptyEl.hidden = false;
-    $("shelfEmptyLoginBtn").hidden = hasProfile;
-    $("shelfEmptySyncBtn").hidden = !hasProfile;
-    $("shelfEmptyText").textContent = hasProfile
-      ? "Chưa có dữ liệu tủ sách. Bấm 'Quét tủ sách ngay' để lấy danh sách sách Kindle của bạn."
-      : "Đăng nhập tài khoản Amazon Nhật để Moneta tự động tải danh sách sách về cho bạn tick chọn.";
+    $("shelfEmptyLoginBtn").hidden = !loginRequired;
+    $("shelfEmptySyncBtn").hidden = !hasProfile || loginRequired;
+    $("shelfEmptyText").textContent = !hasProfile
+      ? "Đăng nhập tài khoản Amazon Nhật để Moneta tự động tải danh sách sách về cho bạn tick chọn."
+      : loginRequired
+      ? "Phiên đăng nhập Amazon đã hết hạn. Hãy bấm nút chìa khóa để đăng nhập lại và tải tủ sách."
+      : "Chưa có dữ liệu tủ sách. Bấm 'Quét tủ sách ngay' để lấy danh sách sách Kindle của bạn.";
     return;
   }
 
@@ -3584,6 +3620,7 @@ $("amazonLibraryBtn").addEventListener("click", async () => {
     if (finalJob?.status === "failed") {
       throw new Error(finalJob.error || finalJob.message || "Không quét được thư viện Kindle.");
     }
+    amazonLoginRequired = false;
     await loadAmazonStatus();
     if (finalJob?.status === "stopped") {
       $("autoLoginHint").textContent = finalJob.message || "Đã dừng quét thư viện Kindle.";
@@ -3596,6 +3633,7 @@ $("amazonLibraryBtn").addEventListener("click", async () => {
     if (isAmazonSessionError(err.message)) {
       amazonLoginRequired = true;
       renderAmazonLoginState();
+      renderAmazonShelf();
     }
     $("autoLoginHint").textContent = err.message;
   } finally {
